@@ -1,7 +1,7 @@
 package vehicles
 
 import (
-	"shipping-app/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/ports/repository"
 )
 
 type ListVehiclesInput struct {

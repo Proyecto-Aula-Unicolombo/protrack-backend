@@ -2,29 +2,32 @@ package routers
 
 import (
 	"database/sql"
-	application "shipping-app/internal/app/application/users/drivers"
-	"shipping-app/internal/app/infrastructure/adapters"
-	drivershandler "shipping-app/internal/app/infrastructure/fiber/handlers/users/driversHandler"
+	"protrack-backend/internal/app/application/users/drivers"
+	"protrack-backend/internal/app/infrastructure/adapters"
+	drivershandler "protrack-backend/internal/app/infrastructure/fiber/handlers/users/driversHandler"
+	"protrack-backend/internal/middleware"
 
 	"github.com/gofiber/fiber/v3"
 )
 
 func SetDriverRouter(apiv1 fiber.Router, db *sql.DB) {
-	txRepo := adapters.NewSQLTxProvider(db)
-	driverRepo := adapters.NewDriverRepositoryAdapter(db)
 	userRepo := adapters.NewUserRepositoryPostgres(db)
+	driverRepo := adapters.NewDriverRepositoryAdapter(db)
+	txProvider := adapters.NewSQLTxProvider(db)
 
-	createDriverUseCase := application.NewCreateDriverUseCase(userRepo, driverRepo, txRepo)
-	listDriverUseCase := application.NewListDriverUseCase(driverRepo, userRepo)
-	getDriverByIdUseCase := application.NewGetByIdDriverUseCase(driverRepo)
-	updateStatusDriverUseCase := application.NewUpdateStatusDriverUseCase(driverRepo)
-	listDriversUnassigned := application.NewListDriverUnassignedUseCase(driverRepo)
+	createDriverUC := drivers.NewCreateDriverUseCase(userRepo, driverRepo, txProvider)
+	listDriverUC := drivers.NewListDriverUseCase(driverRepo, userRepo)
+	getDriverByIdUC := drivers.NewGetByIdDriverUseCase(driverRepo)
+	updateStatusDriverUC := drivers.NewUpdateStatusDriverUseCase(driverRepo)
+	listDriverUnassignedUC := drivers.NewListDriverUnassignedUseCase(driverRepo)
 
-	drivershandler := drivershandler.NewHandlerDrivers(createDriverUseCase, listDriverUseCase, getDriverByIdUseCase, updateStatusDriverUseCase, listDriversUnassigned)
+	handler := drivershandler.NewHandlerDrivers(createDriverUC, listDriverUC, getDriverByIdUC, updateStatusDriverUC, listDriverUnassignedUC)
 
-	apiv1.Post("/drivers", drivershandler.CreateDriver)
-	apiv1.Get("/drivers", drivershandler.ListDrivers)
-	apiv1.Get("/drivers/unassigned", drivershandler.ListUnassignedDrivers)
-	apiv1.Get("/drivers/:id", drivershandler.GetDriverByID)
-	apiv1.Patch("/drivers/:id/status", drivershandler.UpdateStatusDriver)
+	adminOnly := middleware.RequireRoles("admin", "coord")
+	driversGroup := apiv1.Group("/drivers")
+	driversGroup.Post("/", adminOnly, handler.CreateDriver)
+	driversGroup.Get("/", adminOnly, handler.ListDrivers)
+	driversGroup.Get("/unassigned", adminOnly, handler.ListUnassignedDrivers)
+	driversGroup.Get("/:id", middleware.RequireRoles("admin", "coord", "driver"), handler.GetDriverByID)
+	driversGroup.Patch("/:id/status", adminOnly, handler.UpdateStatusDriver)
 }

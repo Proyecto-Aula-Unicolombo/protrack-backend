@@ -2,7 +2,8 @@ package usepackages
 
 import (
 	"errors"
-	services "shipping-app/internal/app/domain/services/package"
+	"fmt"
+	services "protrack-backend/internal/app/domain/services/package"
 )
 
 var (
@@ -83,9 +84,8 @@ func ValidateBusinessRules(domainSvc *services.ValidatePackageService, input Cre
 	if domainSvc == nil {
 		return nil
 	}
-	// Dimension ahora es string descriptivo, no se valida numéricamente
 	if err := domainSvc.ValidatePackageBusinessRules(input.Weight, nil, input.DeclaredValue, input.IsFragile); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrBusinessRuleViolation, err)
 	}
 	return nil
 }

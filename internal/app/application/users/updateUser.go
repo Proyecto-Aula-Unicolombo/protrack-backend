@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"shipping-app/internal/app/application/users/drivers"
-	"shipping-app/internal/app/domain/ports/repository"
-	"shipping-app/internal/utils"
+	"protrack-backend/internal/app/application/users/drivers"
+	"protrack-backend/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/states"
+	"protrack-backend/internal/utils"
 )
 
 type UpdateUserUseCase struct {
@@ -31,12 +32,19 @@ type UpdateUserInput struct {
 
 func (uc *UpdateUserUseCase) Execute(ctx context.Context, input UpdateUserInput) error {
 	if input.ID == 0 {
-		return errors.New("ID inválido")
+		return ErrInvalidID
 	}
 
 	existingUser, err := uc.repo.GetUserByID(input.ID)
 	if err != nil {
-		return errors.New("usuario no encontrado")
+		return ErrUserNotFound
+	}
+
+	if input.Password != "" && len(input.Password) < 8 {
+		return ErrPasswordTooShort
+	}
+	if input.Role != "" && !states.IsValidRole(input.Role) {
+		return ErrInvalidRole
 	}
 
 	tx, err := uc.txProvider.BeginTx(ctx)
@@ -50,23 +58,20 @@ func (uc *UpdateUserUseCase) Execute(ctx context.Context, input UpdateUserInput)
 		}
 	}()
 
-	if existingUser.Role == "driver" {
+	if existingUser.Role == "driver" && (input.Driver.PhoneNumber != "" || input.Driver.LicenseNo != "") {
 		driver, err := uc.driverRepo.GetDriverByUserID(input.ID)
 		if err != nil {
-			return errors.New("driver no found")
+			return errors.New("conductor no encontrado")
 		}
-
 		if input.Driver.PhoneNumber != "" {
 			driver.PhoneNumber = input.Driver.PhoneNumber
 		}
 		if input.Driver.LicenseNo != "" {
 			driver.LicenseNo = input.Driver.LicenseNo
 		}
-
 		driver.UserID = input.ID
-		err = uc.driverRepo.UpdateDriverTx(tx, driver)
-		if err != nil {
-			return errors.New("error updating driver")
+		if err := uc.driverRepo.UpdateDriverTx(tx, driver); err != nil {
+			return fmt.Errorf("error updating driver: %w", err)
 		}
 	}
 
@@ -85,13 +90,15 @@ func (uc *UpdateUserUseCase) Execute(ctx context.Context, input UpdateUserInput)
 			return fmt.Errorf("error hashing password: %w", err)
 		}
 		existingUser.Password = hashedPassword
+	} else {
+		// Leave empty so repository preserves the stored password hash
+		existingUser.Password = ""
 	}
 	if input.Role != "" {
 		existingUser.Role = input.Role
 	}
 
-	err = uc.repo.UpdateUser(tx, existingUser)
-	if err != nil {
+	if err := uc.repo.UpdateUser(tx, existingUser); err != nil {
 		return fmt.Errorf("error updating user: %w", err)
 	}
 

@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"time"
 
-	usepackages "shipping-app/internal/app/application/UsePackages"
-	related "shipping-app/internal/app/application/UsePackages/related"
-	"shipping-app/internal/app/application/vehicles"
-	"shipping-app/internal/app/domain/ports/repository"
+	usepackages "protrack-backend/internal/app/application/UsePackages"
+	related "protrack-backend/internal/app/application/UsePackages/related"
+	"protrack-backend/internal/app/application/vehicles"
+	"protrack-backend/internal/app/domain/ports/repository"
 )
 
 type DriverDTO struct {
@@ -22,8 +22,8 @@ type ResponseOrder struct {
 	Status      string
 	Observation *string
 	TypeService string
-	Driver      DriverDTO
-	Vehicle     vehicles.VehiclesOutput
+	Driver      *DriverDTO               `json:"Driver,omitempty"`
+	Vehicle     *vehicles.VehiclesOutput `json:"Vehicle,omitempty"`
 	CreateAt    time.Time
 	AssignedAt  *time.Time
 	Packages    []*usepackages.ResponsePackage
@@ -122,13 +122,13 @@ func (uc *GetOrderUseCase) Execute(ctx context.Context, id uint) (*ResponseOrder
 		Packages:    packages,
 	}
 
-	if order.DriverID != nil {
+	if order.DriverID != nil && *order.DriverID > 0 {
 		driver, err := uc.driverRepo.GetByID(ctx, *order.DriverID)
 		if err != nil {
 			return nil, fmt.Errorf("get driver: %w", err)
 		}
 
-		orderOutput.Driver = DriverDTO{
+		orderOutput.Driver = &DriverDTO{
 			ID:       driver.ID,
 			Name:     driver.User.Name,
 			LastName: driver.User.LastName,
@@ -136,13 +136,13 @@ func (uc *GetOrderUseCase) Execute(ctx context.Context, id uint) (*ResponseOrder
 		}
 	}
 
-	if order.VehicleID != nil {
+	if order.VehicleID != nil && *order.VehicleID > 0 {
 		vehicle, err := uc.vehicleRepo.GetByID(ctx, *order.VehicleID)
 		if err != nil {
 			return nil, fmt.Errorf("get vehicle: %w", err)
 		}
 
-		orderOutput.Vehicle = vehicles.VehiclesOutput{
+		orderOutput.Vehicle = &vehicles.VehiclesOutput{
 			ID:          vehicle.ID,
 			Plate:       vehicle.Plate,
 			Brand:       vehicle.Brand,

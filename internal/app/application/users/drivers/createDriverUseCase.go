@@ -6,17 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"shipping-app/internal/app/domain/entities"
-	"shipping-app/internal/app/domain/ports/repository"
-	"shipping-app/internal/utils"
+	"protrack-backend/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/ports/repository"
+	"protrack-backend/internal/utils"
 )
 
 type CreateDriverInput struct {
 	Name       string
 	LastName   string
 	Email      string
+	Password   string
 	Phone      string
 	NumLicence string
+}
+
+type CreateDriverOutput struct {
+	UserID            uint   `json:"user_id"`
+	Email             string `json:"email"`
+	TemporaryPassword string `json:"temporary_password,omitempty"`
 }
 
 type CreateDriverUseCase struct {
@@ -38,29 +45,37 @@ var (
 	ErrUserAlreadyExists = errors.New("user already exists")
 )
 
-func (uc *CreateDriverUseCase) Execute(ctx context.Context, input CreateDriverInput) error {
+func (uc *CreateDriverUseCase) Execute(ctx context.Context, input CreateDriverInput) (*CreateDriverOutput, error) {
 	if input.Name == "" || input.LastName == "" || input.Email == "" || input.Phone == "" || input.NumLicence == "" {
-		return ErrInvalidInput
+		return nil, ErrInvalidInput
 	}
 
-	userAlreadyExist, err := uc.userRepo.GetUserByEmail(input.Email)
+	userAlreadyExist, _ := uc.userRepo.GetUserByEmail(input.Email)
 	if userAlreadyExist != nil {
-		return ErrUserAlreadyExists
+		return nil, ErrUserAlreadyExists
 	}
 
-	passwordRandom, err := randomString(10)
-	if err != nil {
-		return err
+	plainPassword := input.Password
+	generatedTemp := ""
+	if plainPassword == "" {
+		var err error
+		plainPassword, err = randomString(12)
+		if err != nil {
+			return nil, err
+		}
+		generatedTemp = plainPassword
+	} else if len(plainPassword) < 8 {
+		return nil, fmt.Errorf("%w: la contraseña debe tener al menos 8 caracteres", ErrInvalidInput)
 	}
 
-	passwordHashed, err := utils.HashPassword(passwordRandom)
+	passwordHashed, err := utils.HashPassword(plainPassword)
 	if err != nil {
-		return errors.New("error hashing password")
+		return nil, errors.New("error hashing password")
 	}
 
 	tx, err := uc.txProvider.BeginTx(ctx)
 	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
+		return nil, fmt.Errorf("begin tx: %w", err)
 	}
 	committed := false
 	defer func() {
@@ -78,38 +93,41 @@ func (uc *CreateDriverUseCase) Execute(ctx context.Context, input CreateDriverIn
 	}
 
 	if err := uc.userRepo.CreateUserTx(tx, &user); err != nil {
-		return err
+		return nil, err
 	}
 
 	driver := entities.Driver{
 		UserID:      user.ID,
 		PhoneNumber: input.Phone,
 		LicenseNo:   input.NumLicence,
+		IsActive:    true,
 	}
 	if err := uc.driver.CreateDriverTx(tx, &driver); err != nil {
-		return errors.New("error creating driver")
+		return nil, fmt.Errorf("error creating driver: %w", err)
 	}
 
 	if err := uc.txProvider.CommitTx(ctx, tx); err != nil {
-		return fmt.Errorf("commit tx: %w", err)
+		return nil, fmt.Errorf("commit tx: %w", err)
 	}
 
 	committed = true
 
-	return nil
+	return &CreateDriverOutput{
+		UserID:            user.ID,
+		Email:             user.Email,
+		TemporaryPassword: generatedTemp,
+	}, nil
 }
 
 func randomString(length int) (string, error) {
-	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*"
-	passwrod := make([]byte, length)
-	for i := range passwrod {
+	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%"
+	password := make([]byte, length)
+	for i := range password {
 		num, err := rand.Int(rand.Reader, big.NewInt(int64(len(charset))))
 		if err != nil {
 			return "", err
 		}
-		passwrod[i] = charset[num.Int64()]
+		password[i] = charset[num.Int64()]
 	}
-
-	return string(passwrod), nil
-
+	return string(password), nil
 }

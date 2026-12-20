@@ -2,14 +2,15 @@ package orders
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
-	"shipping-app/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/ports/repository"
 )
 
 var (
-	ErrCannotDeleteOrder = errors.New("cannot delete order with status other than Pendiente")
+	ErrCannotDeleteOrder = errors.New("solo se pueden eliminar órdenes en estado pendiente")
 )
 
 type DeleteOrderUseCase struct {
@@ -31,18 +32,6 @@ func NewDeleteOrderUseCase(
 }
 
 func (uc *DeleteOrderUseCase) Execute(ctx context.Context, id uint) error {
-	// Verificar que la orden existe y obtener su estado
-	order, err := uc.orderRepo.GetByID(ctx, id)
-	if err != nil {
-		return fmt.Errorf("get order: %w", err)
-	}
-
-	// Solo se pueden eliminar órdenes pendientes
-	if order.Status != "pendiente" {
-		return ErrCannotDeleteOrder
-	}
-
-	// Iniciar transacción para garantizar atomicidad
 	tx, err := uc.txProvider.BeginTx(ctx)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
@@ -54,21 +43,30 @@ func (uc *DeleteOrderUseCase) Execute(ctx context.Context, id uint) error {
 		}
 	}()
 
-	// Desasociar paquetes de la orden (poner idorder = NULL)
+	var currentStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM orders WHERE id = $1 FOR UPDATE`, id).Scan(&currentStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrOrderNotFound
+		}
+		return fmt.Errorf("lock order: %w", err)
+	}
+
+	if currentStatus != "pendiente" {
+		return ErrCannotDeleteOrder
+	}
+
+	// RN-23: Desasociar paquetes y restaurarlos a 'pendiente'
 	if err := uc.packageRepo.UnassignPackagesFromOrder(ctx, tx, id); err != nil {
 		return fmt.Errorf("unassign packages from order: %w", err)
 	}
 
-	// Eliminar orden
 	if err := uc.orderRepo.DeleteWithTx(ctx, tx, id); err != nil {
 		return fmt.Errorf("delete order: %w", err)
 	}
 
-	// Commit transacción
 	if err := uc.txProvider.CommitTx(ctx, tx); err != nil {
 		return fmt.Errorf("commit tx: %w", err)
 	}
 	committed = true
-
 	return nil
 }

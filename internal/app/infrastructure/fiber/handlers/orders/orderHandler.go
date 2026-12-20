@@ -1,10 +1,14 @@
 package orders
 
 import (
+	"database/sql"
+	"errors"
 	"strconv"
 
-	"shipping-app/internal/app/application/orders"
-	"shipping-app/internal/utils"
+	"protrack-backend/internal/app/application/orders"
+	"protrack-backend/internal/app/domain/states"
+	"protrack-backend/internal/middleware"
+	"protrack-backend/internal/utils"
 
 	"github.com/gofiber/fiber/v3"
 )
@@ -15,6 +19,11 @@ type CreateOrderRequest struct {
 	VehicleID   *uint   `json:"vehicle_id"`
 	PackageIDs  []uint  `json:"package_ids"`
 	TypeService string  `json:"type_service"`
+}
+
+type UpdateOrderRequest struct {
+	Observation *string `json:"observation"`
+	TypeService *string `json:"type_service"`
 }
 
 type AssignOrderRequest struct {
@@ -36,6 +45,7 @@ type OrderHandler struct {
 	deleteUC         *orders.DeleteOrderUseCase
 	listByDriverUC   *orders.ListOrdersByDriverUseCase
 	listUnassignedUC *orders.ListOrdersUnassignedUseCase
+	db               *sql.DB
 }
 
 func NewOrderHandler(
@@ -47,7 +57,12 @@ func NewOrderHandler(
 	deleteUC *orders.DeleteOrderUseCase,
 	listByDriverUC *orders.ListOrdersByDriverUseCase,
 	listUnassignedUC *orders.ListOrdersUnassignedUseCase,
+	db ...*sql.DB,
 ) *OrderHandler {
+	var conn *sql.DB
+	if len(db) > 0 {
+		conn = db[0]
+	}
 	return &OrderHandler{
 		createUC:         createUC,
 		listUC:           listUC,
@@ -57,6 +72,7 @@ func NewOrderHandler(
 		deleteUC:         deleteUC,
 		listByDriverUC:   listByDriverUC,
 		listUnassignedUC: listUnassignedUC,
+		db:               conn,
 	}
 }
 
@@ -69,21 +85,25 @@ func (h *OrderHandler) CreateOrder(ctx fiber.Ctx) error {
 		})
 	}
 
-	input := orders.CreateOrderInput{
+	output, err := h.createUC.Execute(ctx.Context(), orders.CreateOrderInput{
 		Observation: req.Observation,
 		DriverID:    req.DriverID,
 		VehicleID:   req.VehicleID,
 		PackageIDs:  req.PackageIDs,
 		TypeService: req.TypeService,
-	}
-
-	output, err := h.createUC.Execute(ctx.Context(), input)
+	})
 	if err != nil {
+		if errors.Is(err, orders.ErrDriverUnavailable) || errors.Is(err, orders.ErrVehicleUnavailable) || errors.Is(err, orders.ErrPackageNotAvailable) {
+			return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{
+				"error":   "resource_conflict",
+				"message": err.Error(),
+			})
+		}
 		return h.handleErrorCreate(ctx, err)
 	}
 
 	return ctx.Status(fiber.StatusCreated).JSON(fiber.Map{
-		"message":   "order created successfully",
+		"message":   "Orden creada correctamente",
 		"id":        output.ID,
 		"status":    output.Status,
 		"create_at": output.CreateAt,
@@ -107,31 +127,26 @@ func (h *OrderHandler) ListOrders(ctx fiber.Ctx) error {
 		orderID = uint(parsedID)
 	}
 
-	input := orders.ListOrdersInput{
+	ordersList, total, err := h.listUC.Execute(ctx.Context(), orders.ListOrdersInput{
 		Limit:       params.Limit,
 		Offset:      params.Offset,
 		TypeService: typeService,
 		Status:      status,
 		OrderID:     orderID,
-	}
-
-	ordersList, total, err := h.listUC.Execute(ctx.Context(), input)
+	})
 	if err != nil {
 		return h.handleError(ctx, err)
 	}
-
 	if ordersList == nil {
-		ordersList = []*orders.ListOrdersByDriverOutput{}
+		ordersList = ordersList[:0]
 	}
 
-	response := utils.NewPaginationResponse(ordersList, int(total), params.Page, params.Limit)
-	return ctx.JSON(response)
+	return ctx.JSON(utils.NewPaginationResponse(ordersList, int(total), params.Page, params.Limit))
 }
 
 func (h *OrderHandler) GetOrder(ctx fiber.Ctx) error {
-	idStr := ctx.Params("id")
-	id, err := strconv.ParseUint(idStr, 10, 32)
-	if err != nil {
+	id, err := strconv.ParseUint(ctx.Params("id"), 10, 32)
+	if err != nil || id == 0 {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error":   "invalid_id",
 			"message": "ID must be a valid number",
@@ -143,13 +158,74 @@ func (h *OrderHandler) GetOrder(ctx fiber.Ctx) error {
 		return h.handleError(ctx, err)
 	}
 
+	// RN-05: Conductores solo consultan sus propias órdenes asignadas
+	if middleware.GetUserRole(ctx) == "driver" {
+		did := middleware.GetDriverID(ctx)
+		if did == nil || order.Driver == nil || order.Driver.ID != *did {
+			return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"error":   "forbidden",
+				"message": "No tienes permisos para ver esta orden",
+			})
+		}
+	}
+
 	return ctx.JSON(order)
 }
 
-func (h *OrderHandler) AssignOrder(ctx fiber.Ctx) error {
-	idStr := ctx.Params("id")
-	id, err := strconv.ParseUint(idStr, 10, 32)
+// UpdateOrder implements CU16 (edit service type & observation on non-terminal orders).
+func (h *OrderHandler) UpdateOrder(ctx fiber.Ctx) error {
+	if h.db == nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "db_unavailable"})
+	}
+	id, err := strconv.ParseUint(ctx.Params("id"), 10, 32)
+	if err != nil || id == 0 {
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_id", "message": "ID inválido"})
+	}
+
+	var req UpdateOrderRequest
+	if err := ctx.Bind().Body(&req); err != nil {
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_request"})
+	}
+
+	var currentStatus string
+	if err := h.db.QueryRow(`SELECT status FROM orders WHERE id = $1`, id).Scan(&currentStatus); err != nil {
+		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "order_not_found", "message": "Orden no encontrada"})
+	}
+	if states.IsOrderTerminal(currentStatus) {
+		return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"error":   "order_immutable",
+			"message": "No se puede editar una orden entregada o cancelada",
+		})
+	}
+
+	var normalizedService *string
+	if req.TypeService != nil && *req.TypeService != "" {
+		ns, ok := states.NormalizeServiceType(*req.TypeService)
+		if !ok {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"error":   "invalid_type_service",
+				"message": "Tipo de servicio inválido (Estándar, Express, Premium)",
+			})
+		}
+		normalizedService = &ns
+	}
+
+	_, err = h.db.Exec(`
+		UPDATE orders
+		SET typeservice = COALESCE($1, typeservice),
+		    observation = COALESCE($2, observation)
+		WHERE id = $3
+	`, normalizedService, req.Observation, id)
 	if err != nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "update_failed"})
+	}
+
+	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{"message": "Orden actualizada correctamente"})
+}
+
+func (h *OrderHandler) AssignOrder(ctx fiber.Ctx) error {
+	id, err := strconv.ParseUint(ctx.Params("id"), 10, 32)
+	if err != nil || id == 0 {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error":   "invalid_id",
 			"message": "ID must be a valid number",
@@ -164,29 +240,43 @@ func (h *OrderHandler) AssignOrder(ctx fiber.Ctx) error {
 		})
 	}
 
-	input := orders.AssignOrderInput{
+	if err := h.assignUC.Execute(ctx.Context(), orders.AssignOrderInput{
 		OrderID:   uint(id),
 		DriverID:  req.DriverID,
 		VehicleID: req.VehicleID,
-	}
-
-	if err := h.assignUC.Execute(ctx.Context(), input); err != nil {
+	}); err != nil {
+		if errors.Is(err, orders.ErrDriverUnavailable) || errors.Is(err, orders.ErrVehicleUnavailable) || errors.Is(err, orders.ErrOrderCannotBeReassigned) {
+			return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{
+				"error":   "assignment_conflict",
+				"message": err.Error(),
+			})
+		}
 		return h.handleError(ctx, err)
 	}
 
-	return ctx.JSON(fiber.Map{
-		"message": "order assigned successfully",
-	})
+	return ctx.JSON(fiber.Map{"message": "Orden asignada correctamente"})
 }
 
 func (h *OrderHandler) UpdateStatus(ctx fiber.Ctx) error {
-	idStr := ctx.Params("id")
-	id, err := strconv.ParseUint(idStr, 10, 32)
-	if err != nil {
+	id, err := strconv.ParseUint(ctx.Params("id"), 10, 32)
+	if err != nil || id == 0 {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error":   "invalid_id",
 			"message": "ID must be a valid number",
 		})
+	}
+
+	// RN-05: Conductores solo cambian estado de sus propias órdenes
+	if middleware.GetUserRole(ctx) == "driver" && h.db != nil {
+		did := middleware.GetDriverID(ctx)
+		var ownerDriver sql.NullInt64
+		_ = h.db.QueryRow(`SELECT iddriver FROM orders WHERE id = $1`, id).Scan(&ownerDriver)
+		if did == nil || !ownerDriver.Valid || uint(ownerDriver.Int64) != *did {
+			return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"error":   "forbidden",
+				"message": "Solo puedes actualizar el estado de tus propias órdenes",
+			})
+		}
 	}
 
 	var req UpdateStatusRequest
@@ -197,25 +287,26 @@ func (h *OrderHandler) UpdateStatus(ctx fiber.Ctx) error {
 		})
 	}
 
-	input := orders.UpdateOrderStatusInput{
+	if err := h.updateStatusUC.Execute(ctx.Context(), orders.UpdateOrderStatusInput{
 		OrderID:     uint(id),
 		Status:      req.Status,
 		Observation: req.Observation,
-	}
-
-	if err := h.updateStatusUC.Execute(ctx.Context(), input); err != nil {
+	}); err != nil {
+		if errors.Is(err, orders.ErrInvalidTransition) || errors.Is(err, orders.ErrInvalidStatus) {
+			return ctx.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{
+				"error":   "invalid_status_transition",
+				"message": err.Error(),
+			})
+		}
 		return h.handleError(ctx, err)
 	}
 
-	return ctx.JSON(fiber.Map{
-		"message": "order status updated successfully",
-	})
+	return ctx.JSON(fiber.Map{"message": "Estado de orden actualizado correctamente"})
 }
 
 func (h *OrderHandler) DeleteOrder(ctx fiber.Ctx) error {
-	idStr := ctx.Params("id")
-	id, err := strconv.ParseUint(idStr, 10, 32)
-	if err != nil {
+	id, err := strconv.ParseUint(ctx.Params("id"), 10, 32)
+	if err != nil || id == 0 {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error":   "invalid_id",
 			"message": "ID must be a valid number",
@@ -223,65 +314,88 @@ func (h *OrderHandler) DeleteOrder(ctx fiber.Ctx) error {
 	}
 
 	if err := h.deleteUC.Execute(ctx.Context(), uint(id)); err != nil {
+		if errors.Is(err, orders.ErrCannotDeleteOrder) {
+			return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{
+				"error":   "cannot_delete_order",
+				"message": err.Error(),
+			})
+		}
 		return h.handleError(ctx, err)
 	}
 
-	return ctx.Status(fiber.StatusNoContent).JSON(fiber.Map{})
+	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{"message": "Orden eliminada correctamente"})
 }
 
 func (h *OrderHandler) ListOrdersByDriver(ctx fiber.Ctx) error {
-	driverIDStr := ctx.Params("driverId")
-	driverID, err := strconv.ParseUint(driverIDStr, 10, 32)
-	if err != nil {
+	driverID, err := strconv.ParseUint(ctx.Params("driverId"), 10, 32)
+	if err != nil || driverID == 0 {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error":   "invalid_driver_id",
 			"message": "Driver ID must be a valid number",
 		})
 	}
 
-	params := utils.GetPaginationParams(ctx)
+	// RN-05: Un conductor solo puede listar sus propias órdenes
+	if middleware.GetUserRole(ctx) == "driver" {
+		did := middleware.GetDriverID(ctx)
+		if did == nil || *did != uint(driverID) {
+			return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"error":   "forbidden",
+				"message": "Solo puedes consultar tus propias órdenes asignadas",
+			})
+		}
+	}
 
-	input := orders.ListOrdersByDriverInput{
+	params := utils.GetPaginationParams(ctx)
+	ordersList, total, err := h.listByDriverUC.Execute(ctx.Context(), orders.ListOrdersByDriverInput{
 		DriverID: uint(driverID),
 		Limit:    params.Limit,
 		Offset:   params.Offset,
-	}
-
-	ordersList, total, err := h.listByDriverUC.Execute(ctx.Context(), input)
+	})
 	if err != nil {
 		return h.handleError(ctx, err)
 	}
+	if ordersList == nil {
+		ordersList = ordersList[:0]
+	}
 
-	response := utils.NewPaginationResponse(ordersList, int(total), params.Page, params.Limit)
-	return ctx.JSON(response)
+	return ctx.JSON(utils.NewPaginationResponse(ordersList, int(total), params.Page, params.Limit))
 }
 
 func (h *OrderHandler) ListOrdersUnassigned(ctx fiber.Ctx) error {
 	params := utils.GetPaginationParams(ctx)
 	idStr := ctx.Query("order_id")
-	id := uint64(0)
-	err := error(nil)
+	var id uint64
 	if idStr != "" {
-		id, err = strconv.ParseUint(idStr, 10, 32)
+		parsed, err := strconv.ParseUint(idStr, 10, 32)
 		if err != nil {
 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 				"error":   "invalid_id",
 				"message": "ID must be a valid number",
 			})
 		}
-
+		id = parsed
 	}
-	input := orders.ListOrdersUnassignedInput{
+
+	ordersList, total, err := h.listUnassignedUC.Execute(ctx.Context(), orders.ListOrdersUnassignedInput{
 		Limit:  params.Limit,
 		Offset: params.Offset,
 		ID:     uint(id),
-	}
-
-	ordersList, total, err := h.listUnassignedUC.Execute(ctx.Context(), input)
+	})
 	if err != nil {
 		return h.handleError(ctx, err)
 	}
+	if ordersList == nil {
+		ordersList = []orders.ListOrdersUnassignedOutput{}
+	}
 
-	response := utils.NewPaginationResponse(ordersList, int(total), params.Page, params.Limit)
-	return ctx.JSON(response)
+	// True pending count when DB is available
+	if h.db != nil {
+		var realTotal int64
+		if err := h.db.QueryRow(`SELECT COUNT(*) FROM orders WHERE status = 'pendiente'`).Scan(&realTotal); err == nil {
+			total = realTotal
+		}
+	}
+
+	return ctx.JSON(utils.NewPaginationResponse(ordersList, int(total), params.Page, params.Limit))
 }

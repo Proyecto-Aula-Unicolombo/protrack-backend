@@ -1,39 +1,78 @@
 package main
 
 import (
+	"context"
 	"log"
-	"shipping-app/internal/app/infrastructure/database/config"
-	"shipping-app/internal/app/infrastructure/fiber/routers"
-	"shipping-app/internal/utils"
-
-	appConfig "shipping-app/internal/app/infrastructure/config"
+	"os"
+	"os/signal"
+	appConfig "protrack-backend/internal/app/infrastructure/config"
+	"protrack-backend/internal/app/infrastructure/database/config"
+	"protrack-backend/internal/app/infrastructure/database/migrations"
+	"protrack-backend/internal/app/infrastructure/fiber/routers"
+	"protrack-backend/internal/app/infrastructure/storage"
+	"protrack-backend/internal/utils"
+	"syscall"
+	"time"
 )
 
 func main() {
+	cfg := appConfig.Load()
 
 	db, err := config.SetDB()
 	if err != nil {
-		log.Fatalf("error al configurar la BD: %v", err)
-		return
+		log.Fatalf("[STARTUP] Error configurando la base de datos: %v", err)
 	}
 	defer db.Close()
 
-	cfg := appConfig.Load()
-
-	generateReportSvc, conn, err := utils.InitServicesRabbitMQ(cfg, db)
-	if err != nil {
-		log.Fatalf("error to init services %v: ", err)
+	// Run idempotent embedded SQL migrations automatically on startup
+	if err := migrations.Run(db); err != nil {
+		log.Fatalf("[STARTUP] Error ejecutando migraciones SQL: %v", err)
 	}
-	defer conn.Close()
+
+	rootCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	storageSvc := storage.NewStorageService(cfg.Storage)
+
+	messaging, err := utils.InitServicesMessaging(rootCtx, cfg, db)
+	if err != nil {
+		log.Fatalf("[STARTUP] Error iniciando servicios de mensajería/SMTP: %v", err)
+	}
+	defer messaging.Close()
 
 	app, err := utils.InitFiber()
 	if err != nil {
-		log.Fatal("error al configurar fiber")
+		log.Fatalf("[STARTUP] Error configurando Fiber: %v", err)
 	}
 
-	routers.SetupRouters(app, db, generateReportSvc)
+	routers.SetupRouters(app, routers.RouterDeps{
+		DB:                db,
+		Cfg:               cfg,
+		GenerateReportSvc: messaging.GenerateReportSvc,
+		StorageSvc:        storageSvc,
+		EmailSender:       messaging.EmailSender,
+		QueueProvider:     messaging.QueueProvider,
+		QueueHealthy:      messaging.QueueHealthy,
+		RabbitHealthy:     messaging.RabbitHealthy,
+	})
 
-	if err := app.Listen(":8080"); err != nil {
-		log.Fatalf("error al iniciar el servidor: %v", err)
+	// Graceful shutdown on SIGINT / SIGTERM
+	go func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		sig := <-sigCh
+		log.Printf("[SHUTDOWN] Señal recibida (%v); cerrando servidor ordenadamente...", sig)
+		cancel()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shutdownCancel()
+		if err := app.ShutdownWithContext(shutdownCtx); err != nil {
+			log.Printf("[SHUTDOWN] Error deteniendo HTTP: %v", err)
+		}
+	}()
+
+	addr := ":" + cfg.Port
+	log.Printf("[STARTUP] ProTrack API escuchando en %s (env=%s)", addr, cfg.AppEnv)
+	if err := app.Listen(addr); err != nil {
+		log.Printf("[SHUTDOWN] Servidor detenido: %v", err)
 	}
 }

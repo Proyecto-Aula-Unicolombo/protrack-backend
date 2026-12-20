@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"shipping-app/internal/app/domain/events"
+	"protrack-backend/internal/app/domain/events"
 	"time"
 )
 
@@ -25,7 +25,7 @@ func (r *ReportDataFetcherPostgres) FetchReportData(packageId uint) (*events.Rep
 	defer cancel()
 
 	query := `
-		SELECT 
+		SELECT
 			p.id,
 			p.numpackage,
 			p.status,
@@ -36,7 +36,12 @@ func (r *ReportDataFetcherPostgres) FetchReportData(packageId uint) (*events.Rep
 			s.email AS sender_email,
 			id_info.id AS info_delivery_id,
 			id_info.observations,
-			id_info.reason_cancellation
+			id_info.reason_cancellation,
+			COALESCE(id_info.photo_delivery, ''),
+			id_info.signature_received,
+			id_info.evidence_hash,
+			id_info.delivered_lat,
+			id_info.delivered_lng
 		FROM packages p
 		INNER JOIN addresspackages ap ON ap.id = p.idaddresspackage
 		INNER JOIN senders s ON s.id = p.idsender
@@ -49,6 +54,10 @@ func (r *ReportDataFetcherPostgres) FetchReportData(packageId uint) (*events.Rep
 		infoDeliveryID     sql.NullInt64
 		observation        sql.NullString
 		reasonCancellation sql.NullString
+		signature          sql.NullString
+		evidenceHash       sql.NullString
+		deliveredLat       sql.NullFloat64
+		deliveredLng       sql.NullFloat64
 	)
 
 	err := r.db.QueryRowContext(ctx, query, packageId).Scan(
@@ -63,13 +72,18 @@ func (r *ReportDataFetcherPostgres) FetchReportData(packageId uint) (*events.Rep
 		&infoDeliveryID,
 		&observation,
 		&reasonCancellation,
+		&evt.PhotoDelivery,
+		&signature,
+		&evidenceHash,
+		&deliveredLat,
+		&deliveredLng,
 	)
 
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("paquete #%d no encontrado", packageId)
 		}
-		return nil, fmt.Errorf("fetch report data pkg#%d: %w ", packageId, err)
+		return nil, fmt.Errorf("fetch report data pkg#%d: %w", packageId, err)
 	}
 
 	if infoDeliveryID.Valid {
@@ -80,6 +94,20 @@ func (r *ReportDataFetcherPostgres) FetchReportData(packageId uint) (*events.Rep
 	}
 	if reasonCancellation.Valid {
 		evt.ReasonCancellation = &reasonCancellation.String
+	}
+	if signature.Valid && signature.String != "" {
+		evt.SignatureReceived = &signature.String
+	}
+	if evidenceHash.Valid && evidenceHash.String != "" {
+		evt.EvidenceHash = &evidenceHash.String
+	}
+	if deliveredLat.Valid {
+		v := deliveredLat.Float64
+		evt.DeliveredLat = &v
+	}
+	if deliveredLng.Valid {
+		v := deliveredLng.Float64
+		evt.DeliveredLng = &v
 	}
 
 	evt.CoordinatorEmail = r.coordinatorEmail

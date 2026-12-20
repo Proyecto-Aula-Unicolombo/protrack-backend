@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"shipping-app/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/entities"
 )
 
 type AddressPackageRepositoryPostgres struct {

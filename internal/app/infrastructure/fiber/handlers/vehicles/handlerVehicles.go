@@ -2,9 +2,9 @@ package vehicles
 
 import (
 	"errors"
-	"shipping-app/internal/app/application/vehicles"
-	"shipping-app/internal/app/infrastructure/adapters"
-	"shipping-app/internal/utils"
+	"protrack-backend/internal/app/application/vehicles"
+	"protrack-backend/internal/app/infrastructure/adapters"
+	"protrack-backend/internal/utils"
 	"strconv"
 
 	"github.com/gofiber/fiber/v3"
@@ -19,11 +19,12 @@ type CreateVehicleRequest struct {
 }
 
 type UpdateVehicleRequest struct {
-	Plate       string `json:"plate"`
-	Brand       string `json:"brand"`
-	Model       string `json:"model"`
-	Color       string `json:"color"`
-	VehicleType string `json:"vehicleType"`
+	Plate            string `json:"plate"`
+	Brand            string `json:"brand"`
+	Model            string `json:"model"`
+	Color            string `json:"color"`
+	VehicleType      string `json:"vehicle_type"`
+	VehicleTypeCamel string `json:"vehicleType"`
 }
 
 type ErrorResponse struct {
@@ -157,15 +158,15 @@ func (h *HandlerVehicle) ListVehiclesSimple(ctx fiber.Ctx) error {
 
 func (h *HandlerVehicle) handleDeleteVehicleError(ctx fiber.Ctx, err error) error {
 	switch {
-	case errors.Is(err, vehicles.ErrVehicleNotFoundDelete):
+	case errors.Is(err, vehicles.ErrVehicleNotFoundDelete), errors.Is(err, vehicles.ErrVehicleNotFound):
 		return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{
 			Error:   "vehicle_not_found",
 			Message: "Vehículo no registrado",
 		})
 	case errors.Is(err, vehicles.ErrVehicleHasActiveOrders):
 		return ctx.Status(fiber.StatusConflict).JSON(ErrorResponse{
-			Error:   "vehicle_is_actve_in_order",
-			Message: "vehicle has active orders and cannot be deleted",
+			Error:   "vehicle_is_active_in_order",
+			Message: "El vehículo tiene órdenes activas y no puede ser eliminado",
 		})
 	default:
 		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
@@ -213,20 +214,36 @@ func (h *HandlerVehicle) UpdateVehicle(ctx fiber.Ctx) error {
 		})
 	}
 
+	vType := req.VehicleType
+	if vType == "" {
+		vType = req.VehicleTypeCamel
+	}
 	input := vehicles.UpdateVehicleInput{
 		ID:          uint(id),
 		Plate:       req.Plate,
 		Brand:       req.Brand,
 		Model:       req.Model,
 		Color:       req.Color,
-		VehicleType: req.VehicleType,
+		VehicleType: vType,
 	}
 
 	err = h.updateVehicleUseCase.Execute(ctx, input)
 	if err != nil {
+		if errors.Is(err, vehicles.ErrVehicleInActiveOrder) {
+			return ctx.Status(fiber.StatusConflict).JSON(ErrorResponse{
+				Error:   "vehicle_in_active_order",
+				Message: err.Error(),
+			})
+		}
+		if errors.Is(err, vehicles.ErrVehicleNotFound) {
+			return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{
+				Error:   "vehicle_not_found",
+				Message: "Vehículo no registrado",
+			})
+		}
 		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
 			Error:   "update_failed",
-			Message: err.Error(),
+			Message: "No se pudo actualizar el vehículo",
 		})
 	}
 

@@ -4,7 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"shipping-app/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/entities"
 )
 
 var (
@@ -20,37 +20,45 @@ func NewUserRepositoryPostgres(db *sql.DB) *UserRepositoryPostgres {
 }
 
 func (r *UserRepositoryPostgres) CreateUserTx(tx *sql.Tx, user *entities.User) error {
+	tenantID := user.TenantID
+	if tenantID == 0 {
+		tenantID = 1
+	}
 	query := `
-		INSERT INTO users (name, lastname, email, password, role)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO users (tenant_id, name, lastname, email, password, role)
+		VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING id
 	`
 
 	var err error
 	if tx != nil {
-		err = tx.QueryRow(query, user.Name, user.LastName, user.Email, user.Password, user.Role).Scan(&user.ID)
+		err = tx.QueryRow(query, tenantID, user.Name, user.LastName, user.Email, user.Password, user.Role).Scan(&user.ID)
+	} else {
+		err = r.db.QueryRow(query, tenantID, user.Name, user.LastName, user.Email, user.Password, user.Role).Scan(&user.ID)
 	}
 	if err != nil {
 		return fmt.Errorf("error creating user: %w", err)
 	}
-
 	return nil
 }
 
 func (r *UserRepositoryPostgres) GetUserByID(id uint) (*entities.User, error) {
 	var user entities.User
-	query := `SELECT id, name, lastname, email, role FROM users WHERE id = $1`
+	query := `SELECT id, COALESCE(tenant_id, 1), name, lastname, email, password, role, COALESCE(is_active, true) FROM users WHERE id = $1`
 
 	err := r.db.QueryRow(query, id).Scan(
 		&user.ID,
+		&user.TenantID,
 		&user.Name,
 		&user.LastName,
 		&user.Email,
+		&user.Password,
 		&user.Role,
+		&user.IsActive,
 	)
 
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrUserNotFound
 		}
 		return nil, fmt.Errorf("error fetching user by id: %w", err)
@@ -61,19 +69,21 @@ func (r *UserRepositoryPostgres) GetUserByID(id uint) (*entities.User, error) {
 
 func (r *UserRepositoryPostgres) GetUserByEmail(email string) (*entities.User, error) {
 	var user entities.User
-	query := `SELECT id, name, lastname, email, password, role FROM users WHERE email = $1`
+	query := `SELECT id, COALESCE(tenant_id, 1), name, lastname, email, password, role, COALESCE(is_active, true) FROM users WHERE email = $1`
 
 	err := r.db.QueryRow(query, email).Scan(
 		&user.ID,
+		&user.TenantID,
 		&user.Name,
 		&user.LastName,
 		&user.Email,
 		&user.Password,
 		&user.Role,
+		&user.IsActive,
 	)
 
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrUserNotFound
 		}
 		return nil, fmt.Errorf("error fetching user by email: %w", err)
@@ -82,14 +92,13 @@ func (r *UserRepositoryPostgres) GetUserByEmail(email string) (*entities.User, e
 	return &user, nil
 }
 
-// ListUsers del compañero (con paginación y búsqueda)
 func (r *UserRepositoryPostgres) ListUsers(limit, offset int, nameOrLastname, role string) ([]*entities.User, error) {
-	query := `SELECT id, name, lastname, email, role FROM users WHERE 1=1`
+	query := `SELECT id, COALESCE(tenant_id, 1), name, lastname, email, role, COALESCE(is_active, true) FROM users WHERE 1=1`
 	args := []interface{}{}
 	argPosition := 1
 
 	if nameOrLastname != "" {
-		query += fmt.Sprintf(" AND (name ILIKE $%d OR lastname ILIKE $%d)", argPosition, argPosition)
+		query += fmt.Sprintf(" AND (name ILIKE $%d OR lastname ILIKE $%d OR email ILIKE $%d)", argPosition, argPosition, argPosition)
 		args = append(args, "%"+nameOrLastname+"%")
 		argPosition++
 	}
@@ -100,7 +109,7 @@ func (r *UserRepositoryPostgres) ListUsers(limit, offset int, nameOrLastname, ro
 		argPosition++
 	}
 
-	query += " ORDER BY id LIMIT $" + fmt.Sprint(argPosition) + " OFFSET $" + fmt.Sprint(argPosition+1)
+	query += fmt.Sprintf(" ORDER BY id DESC LIMIT $%d OFFSET $%d", argPosition, argPosition+1)
 	args = append(args, limit, offset)
 
 	rows, err := r.db.Query(query, args...)
@@ -112,7 +121,7 @@ func (r *UserRepositoryPostgres) ListUsers(limit, offset int, nameOrLastname, ro
 	var users []*entities.User
 	for rows.Next() {
 		var user entities.User
-		if err := rows.Scan(&user.ID, &user.Name, &user.LastName, &user.Email, &user.Role); err != nil {
+		if err := rows.Scan(&user.ID, &user.TenantID, &user.Name, &user.LastName, &user.Email, &user.Role, &user.IsActive); err != nil {
 			return nil, fmt.Errorf("error scanning user row: %w", err)
 		}
 		users = append(users, &user)
@@ -121,7 +130,7 @@ func (r *UserRepositoryPostgres) ListUsers(limit, offset int, nameOrLastname, ro
 }
 
 func (r *UserRepositoryPostgres) GetAllUsers() ([]*entities.User, error) {
-	query := `SELECT id, name, lastname, email, role FROM users ORDER BY id`
+	query := `SELECT id, COALESCE(tenant_id, 1), name, lastname, email, role, COALESCE(is_active, true) FROM users ORDER BY id DESC`
 
 	rows, err := r.db.Query(query)
 	if err != nil {
@@ -132,24 +141,13 @@ func (r *UserRepositoryPostgres) GetAllUsers() ([]*entities.User, error) {
 	var users []*entities.User
 	for rows.Next() {
 		var user entities.User
-		err := rows.Scan(
-			&user.ID,
-			&user.Name,
-			&user.LastName,
-			&user.Email,
-			&user.Role,
-		)
-		if err != nil {
+		if err := rows.Scan(&user.ID, &user.TenantID, &user.Name, &user.LastName, &user.Email, &user.Role, &user.IsActive); err != nil {
 			return nil, fmt.Errorf("error scanning user: %w", err)
 		}
 		users = append(users, &user)
 	}
 
-	if err = rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating users: %w", err)
-	}
-
-	return users, nil
+	return users, rows.Err()
 }
 
 func (r *UserRepositoryPostgres) DeleteUser(tx *sql.Tx, id uint) error {
@@ -158,34 +156,34 @@ func (r *UserRepositoryPostgres) DeleteUser(tx *sql.Tx, id uint) error {
 	if err != nil {
 		return fmt.Errorf("error deleting user: %w", err)
 	}
-
 	rowsAffected, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("error checking rows affected: %w", err)
 	}
 	if rowsAffected == 0 {
-		return errors.New("usuario no encontrado")
+		return ErrUserNotFound
 	}
-
 	return nil
 }
 
 func (r *UserRepositoryPostgres) UpdateUser(tx *sql.Tx, user *entities.User) error {
-	query := `
-		UPDATE users 
-		SET name = $1, lastname = $2, email = $3, role = $4, password = $5
-		WHERE id = $6
-	`
-
-	res, err := tx.Exec(
-		query,
-		user.Name,
-		user.LastName,
-		user.Email,
-		user.Role,
-		user.Password,
-		user.ID,
+	var (
+		res sql.Result
+		err error
 	)
+	if user.Password != "" {
+		res, err = tx.Exec(`
+			UPDATE users
+			SET name = $1, lastname = $2, email = $3, role = $4, password = $5, updated_at = CURRENT_TIMESTAMP
+			WHERE id = $6
+		`, user.Name, user.LastName, user.Email, user.Role, user.Password, user.ID)
+	} else {
+		res, err = tx.Exec(`
+			UPDATE users
+			SET name = $1, lastname = $2, email = $3, role = $4, updated_at = CURRENT_TIMESTAMP
+			WHERE id = $5
+		`, user.Name, user.LastName, user.Email, user.Role, user.ID)
+	}
 	if err != nil {
 		return fmt.Errorf("error updating user: %w", err)
 	}
@@ -195,17 +193,28 @@ func (r *UserRepositoryPostgres) UpdateUser(tx *sql.Tx, user *entities.User) err
 		return fmt.Errorf("error checking rows affected: %w", err)
 	}
 	if rowsAffected == 0 {
-		return errors.New("usuario no encontrado")
+		return ErrUserNotFound
 	}
-
 	return nil
 }
 
 func (r *UserRepositoryPostgres) CountUsers(nameOrLastname, role string) (int64, error) {
-	query := `SELECT COUNT(*) FROM users WHERE (name ILIKE $1 OR lastname ILIKE $1) AND role ILIKE $2`
+	query := `SELECT COUNT(*) FROM users WHERE 1=1`
+	args := []interface{}{}
+	argPosition := 1
+
+	if nameOrLastname != "" {
+		query += fmt.Sprintf(" AND (name ILIKE $%d OR lastname ILIKE $%d OR email ILIKE $%d)", argPosition, argPosition, argPosition)
+		args = append(args, "%"+nameOrLastname+"%")
+		argPosition++
+	}
+	if role != "" && role != "all" {
+		query += fmt.Sprintf(" AND role = $%d", argPosition)
+		args = append(args, role)
+	}
+
 	var count int64
-	err := r.db.QueryRow(query, "%"+nameOrLastname+"%", "%"+role+"%").Scan(&count)
-	if err != nil {
+	if err := r.db.QueryRow(query, args...).Scan(&count); err != nil {
 		return 0, fmt.Errorf("error counting users: %w", err)
 	}
 	return count, nil

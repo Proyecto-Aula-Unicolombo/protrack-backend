@@ -1,80 +1,114 @@
-version: "3.8"
-
 services:
   db:
     image: postgis/postgis:16-3.4-alpine
-    ports: 
+    ports:
       - "5433:5432"
     environment:
-      POSTGRES_USER: ${DB_USER}
-      POSTGRES_PASSWORD: ${DB_PASSWORD}
-      POSTGRES_DB: ${DB_NAME}
+      POSTGRES_USER: ${DB_USER:-protrack}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-protrack123}
+      POSTGRES_DB: ${DB_NAME:-protrack_db}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 20s
-      timeout: 15s
-      retries: 5
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-protrack} -d ${DB_NAME:-protrack_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     networks:
-      - app-network
+      - protrack-dev
     volumes:
       - db_data:/var/lib/postgresql/data
       - ./internal/app/infrastructure/database/sql/init:/docker-entrypoint-initdb.d:ro
+
   rabbitmq:
     image: rabbitmq:4-management
     ports:
       - "5672:5672"
       - "15672:15672"
     environment:
-      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER}
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-admin}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-secret123}
     healthcheck:
-      test: rabbitmq-diagnostics ping
-      interval: 30s
-      timeout: 20s
-      retries: 5
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
     networks:
-      - rabbit-network
+      - protrack-dev
+
+  minio:
+    image: coollabsio/minio:latest
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-protrackadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-protracksecret123}
+    volumes:
+      - minio_dev_data:/data
+    networks:
+      - protrack-dev
 
   mailhog:
-    image: mailhog/mailhog
+    image: axllent/mailpit:latest
     ports:
       - "1025:1025"
-      - "8025:8025" 
+      - "8025:8025"
     networks:
-      - mail-network
+      - protrack-dev
+
   app:
     build: .
     ports:
       - "8000:8080"
     environment:
-      DB_HOST: ${DB_HOST}
-      DB_PORT: ${DB_PORT}
-      DB_USER: ${DB_USER}
-      DB_PASSWORD: ${DB_PASSWORD}
-      DB_NAME: ${DB_NAME}
-      RABBITMQ_URL: ${RABBITMQ_URL}
-      SMTP_HOST: ${SMTP_HOST}
-      SMTP_PORT: ${SMTP_PORT}
-      SMTP_FROM: ${SMTP_FROM}
-      COORDINATOR_EMAIL: ${COORDINATOR_EMAIL}
+      APP_ENV: ${APP_ENV:-development}
+      PORT: 8080
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER:-protrack}
+      DB_PASSWORD: ${DB_PASSWORD:-protrack123}
+      DB_NAME: ${DB_NAME:-protrack_db}
+      JWT_SECRET: ${JWT_SECRET:-protrack-dev-only-jwt-secret-min-32-chars!}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:5173,http://localhost:8100,capacitor://localhost,https://localhost}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8000}
+      QUEUE_PROVIDER: ${QUEUE_PROVIDER:-rabbitmq}
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://admin:secret123@rabbitmq:5672/}
+      SQS_REGION: ${SQS_REGION:-us-east-1}
+      SQS_ACCESS_KEY: ${SQS_ACCESS_KEY:-}
+      SQS_SECRET_KEY: ${SQS_SECRET_KEY:-}
+      SQS_SESSION_TOKEN: ${SQS_SESSION_TOKEN:-}
+      SQS_QUEUE_INCIDENTS_URL: ${SQS_QUEUE_INCIDENTS_URL:-}
+      SQS_QUEUE_DELIVERIES_URL: ${SQS_QUEUE_DELIVERIES_URL:-}
+      SQS_QUEUE_ERRORS_URL: ${SQS_QUEUE_ERRORS_URL:-}
+      SQS_VISIBILITY_TIMEOUT: ${SQS_VISIBILITY_TIMEOUT:-30}
+      SQS_WAIT_TIME_SECONDS: ${SQS_WAIT_TIME_SECONDS:-20}
+      SQS_MAX_MESSAGES: ${SQS_MAX_MESSAGES:-5}
+      SQS_ERROR_BACKOFF_SECONDS: ${SQS_ERROR_BACKOFF_SECONDS:-3}
+      SMTP_HOST: ${SMTP_HOST:-mailhog}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-notificaciones@protrack.co}
+      COORDINATOR_EMAIL: ${COORDINATOR_EMAIL:-coord@protrack.co}
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-local}
+      STORAGE_PUBLIC_URL: ${STORAGE_PUBLIC_URL:-/uploads}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_BUCKET: ${S3_BUCKET:-protrack-media}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-protrackadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-protracksecret123}
+      S3_REGION: ${S3_REGION:-us-east-1}
     depends_on:
       rabbitmq:
         condition: service_healthy
       db:
         condition: service_healthy
     networks:
-      - app-network
-      - rabbit-network
-      - mail-network
+      - protrack-dev
 
-  
 networks:
-  app-network:
-    driver: bridge
-  rabbit-network:
-    driver: bridge
-  mail-network:
+  protrack-dev:
     driver: bridge
 
 volumes:
   db_data:
+  minio_dev_data:

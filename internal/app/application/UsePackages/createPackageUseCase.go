@@ -3,10 +3,10 @@ package usepackages
 import (
 	"context"
 	"fmt"
-	related "shipping-app/internal/app/application/UsePackages/related"
-	"shipping-app/internal/app/domain/entities"
-	"shipping-app/internal/app/domain/ports/repository"
-	services "shipping-app/internal/app/domain/services/package"
+	related "protrack-backend/internal/app/application/UsePackages/related"
+	"protrack-backend/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/ports/repository"
+	services "protrack-backend/internal/app/domain/services/package"
 )
 
 type CreatePackageInput struct {
@@ -21,7 +21,8 @@ type CreatePackageInput struct {
 	StatusDelivery       *related.StatusDeliveryInput
 	ComercialInformation *related.ComercialInformationInput
 	Receiver             *related.ReceiverInput
-	SenderDocument       string 
+	SenderID             uint
+	SenderDocument       string
 }
 
 type CreatePackageOutput struct {

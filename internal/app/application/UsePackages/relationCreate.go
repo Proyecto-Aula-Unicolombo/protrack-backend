@@ -6,16 +6,13 @@ import (
 	"errors"
 	"fmt"
 
-	related "shipping-app/internal/app/application/UsePackages/related"
-	"shipping-app/internal/app/domain/entities"
-	"shipping-app/internal/app/domain/ports/repository"
+	related "protrack-backend/internal/app/application/UsePackages/related"
+	"protrack-backend/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/ports/repository"
 )
 
 var ErrMissingRelatedInput = errors.New("missing related input")
 
-// CreateOrFetchRelatedEntities crea (si ID==0) o verifica (si ID!=0) las entidades relacionadas dentro de la tx.
-// Devuelve las entidades resultantes con sus IDs ya establecidos (creadas o existentes).
-// Si alguna creación/consulta falla retorna error y el caller debe hacer rollback.
 func CreateOrFetchRelatedEntitiesFromDTOs(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -31,54 +28,48 @@ func CreateOrFetchRelatedEntitiesFromDTOs(
 	*entities.Receiver,
 	error,
 ) {
-	// AddressPackage - Buscar por origin + destination
 	if input.AddressPackage == nil {
 		return nil, nil, nil, nil, fmt.Errorf("%w: addresspackage", ErrMissingRelatedInput)
 	}
 
-	addrEntity, err := addressRepo.FindByRoute(ctx, input.AddressPackage.Origin, input.AddressPackage.Destination)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, nil, nil, nil, fmt.Errorf("find addresspackage: %w", err)
+	// Always create a dedicated address row so delivery_instructions and geocoded coordinates are never overwritten
+	addrEntity := mapAddressInputToEntity(input.AddressPackage)
+	if err := addressRepo.Create(ctx, tx, addrEntity); err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("create addresspackage: %w", err)
 	}
 
-	if addrEntity == nil {
-		// No existe, crear nueva
-		addrEntity = mapAddressInputToEntity(input.AddressPackage)
-		if err := addressRepo.Create(ctx, tx, addrEntity); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("create addresspackage: %w", err)
-		}
-	}
-
-	// ComercialInformation - Siempre crear nueva (específica del paquete)
 	if input.ComercialInformation == nil {
 		return nil, nil, nil, nil, fmt.Errorf("%w: comercialinformation", ErrMissingRelatedInput)
 	}
-
 	cominfoEntity := mapComercialInputToEntity(input.ComercialInformation)
 	if err := comercialRepo.Create(ctx, tx, cominfoEntity); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("create comercialinformation: %w", err)
 	}
 
-	senderEntity, err := senderRepo.FindByEmailOrDocument(ctx, "", input.SenderDocument)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, nil, nil, nil, fmt.Errorf("find sender: %w", err)
+	var senderEntity *entities.Sender
+	var err error
+	if input.SenderID > 0 {
+		senderEntity, err = senderRepo.GetByID(ctx, input.SenderID)
+		if err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("find sender by id: %w", err)
+		}
+	} else {
+		senderEntity, err = senderRepo.FindByEmailOrDocument(ctx, "", input.SenderDocument)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, nil, nil, fmt.Errorf("find sender: %w", err)
+		}
+	}
+	if senderEntity == nil {
+		return nil, nil, nil, nil, fmt.Errorf("%w: sender", ErrRelatedEntityNotFound)
 	}
 
-	// Receiver - Buscar por email
 	if input.Receiver == nil {
 		return nil, nil, nil, nil, fmt.Errorf("%w: receiver", ErrMissingRelatedInput)
 	}
-
-	receiverEntity, err := receiverRepo.FindByEmailWithTx(ctx, tx, input.Receiver.Email)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, nil, nil, nil, fmt.Errorf("find receiver: %w", err)
-	}
-
-	if receiverEntity == nil {
-		receiverEntity = mapReceiverInputToEntity(input.Receiver)
-		if err := receiverRepo.Create(ctx, tx, receiverEntity); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("create receiver: %w", err)
-		}
+	// Upsert atomically inside tx to avoid concurrent email UNIQUE collisions and keep contact info fresh
+	receiverEntity := mapReceiverInputToEntity(input.Receiver)
+	if err := receiverRepo.Create(ctx, tx, receiverEntity); err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("create receiver: %w", err)
 	}
 
 	return addrEntity, cominfoEntity, senderEntity, receiverEntity, nil

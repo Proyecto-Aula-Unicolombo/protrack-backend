@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"log"
 
-	"shipping-app/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/entities"
 )
 
 type ReceiverRepositoryPostgres struct {
@@ -79,6 +79,10 @@ func (r *ReceiverRepositoryPostgres) Create(ctx context.Context, tx *sql.Tx, rec
 	query := `
 		INSERT INTO receivers (name, lastname, phonenumber, email)
 		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (email) DO UPDATE SET
+			name = EXCLUDED.name,
+			lastname = EXCLUDED.lastname,
+			phonenumber = EXCLUDED.phonenumber
 		RETURNING id
 	`
 

@@ -3,9 +3,9 @@ package services
 import (
 	"fmt"
 	"log"
-	"shipping-app/internal/app/domain/events"
-	"shipping-app/internal/app/domain/ports/output"
-	"shipping-app/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/events"
+	"protrack-backend/internal/app/domain/ports/output"
+	"protrack-backend/internal/app/domain/ports/repository"
 	"strings"
 	"time"
 )

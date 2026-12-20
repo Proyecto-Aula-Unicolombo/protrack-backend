@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"shipping-app/internal/app/domain/entities"
-	"shipping-app/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/ports/repository"
 
 	"github.com/twpayne/go-geom"
 )

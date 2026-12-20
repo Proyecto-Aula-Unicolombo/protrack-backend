@@ -2,35 +2,26 @@ package routers
 
 import (
 	"database/sql"
-	trackingApp "shipping-app/internal/app/application/tracking"
-	"shipping-app/internal/app/infrastructure/adapters"
-	trackingHandler "shipping-app/internal/app/infrastructure/fiber/handlers/tracking"
+	"protrack-backend/internal/app/application/tracking"
+	"protrack-backend/internal/app/infrastructure/adapters"
+	trackingHandler "protrack-backend/internal/app/infrastructure/fiber/handlers/tracking"
+	"protrack-backend/internal/externalServices/auth"
+	"protrack-backend/internal/middleware"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 )
 
-// SetPublicTrackingRouter - Rutas públicas de tracking para clientes (sin autenticación)
-func SetPublicTrackingRouter(apiv1 fiber.Router, db *sql.DB) {
+func SetPublicTrackingRouter(apiv1 fiber.Router, db *sql.DB, jwtService *auth.JWTService) {
 	packageRepo := adapters.NewPackageRepositoryPostgres(db)
 	trackRepo := adapters.NewTrackRepositoryPostgres(db)
 	orderRepo := adapters.NewOrderRepositoryPostgres(db)
 	addressRepo := adapters.NewAddressPackageRepositoryPostgres(db)
-	reciverRepo := adapters.NewReceiverRepositoryPostgres(db)
+	receiverRepo := adapters.NewReceiverRepositoryPostgres(db)
 
-	trackPackageUC := trackingApp.NewTrackPackageUseCase(
-		packageRepo,
-		trackRepo,
-		orderRepo,
-		addressRepo,
-		reciverRepo,
-	)
+	trackPackageUC := tracking.NewTrackPackageUseCase(packageRepo, trackRepo, orderRepo, addressRepo, receiverRepo)
+	handler := trackingHandler.NewTrackingHandler(trackPackageUC, nil, nil, nil, db, jwtService, nil, nil)
 
-	handler := trackingHandler.NewTrackingHandler(
-		trackPackageUC,
-		nil,
-		nil,
-		nil,
-	)
-
-	apiv1.Get("/public/tracking/:num_package", handler.TrackPackageByNumber)
+	pubLimiter := middleware.RateLimit(60, time.Minute, func(c fiber.Ctx) string { return "pubtrack:" + c.IP() })
+	apiv1.Get("/public/tracking/:num_package", pubLimiter, handler.TrackPackageByNumber)
 }

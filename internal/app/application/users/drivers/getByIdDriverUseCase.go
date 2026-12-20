@@ -3,7 +3,7 @@ package drivers
 import (
 	"context"
 	"errors"
-	"shipping-app/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/ports/repository"
 )
 
 type GetDriverOutput struct {

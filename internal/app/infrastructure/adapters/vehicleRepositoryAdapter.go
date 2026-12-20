@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"shipping-app/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/entities"
 
 	"github.com/lib/pq"
 )
@@ -83,9 +83,9 @@ func (r *VehicleRepositoryPostgres) GetByID(ctx context.Context, id uint) (*enti
 func (r *VehicleRepositoryPostgres) HasActiveVehicleInOrder(ctx context.Context, id uint) (bool, error) {
 	query := `
 		SELECT EXISTS(
-			SELECT 1 FROM orders 
+			SELECT 1 FROM orders
 			WHERE idvehicle = $1
-			AND status IN ('asignada', 'en camino')
+			AND status IN ('pendiente', 'asignada', 'en camino', 'incidente')
 		)
 	`
 
@@ -239,8 +239,13 @@ func (r *VehicleRepositoryPostgres) ListVehiclesUnassigned() ([]*entities.Vehicl
 			v.model,
 			v.vehicletype
 		FROM vehicles v
-		LEFT JOIN orders o ON v.id = o.idvehicle
-		WHERE o.id IS NULL
+		WHERE COALESCE(v.is_active, true) = true
+		  AND NOT EXISTS (
+			SELECT 1 FROM orders o
+			WHERE o.idvehicle = v.id
+			  AND o.status IN ('asignada', 'en camino')
+		  )
+		ORDER BY v.id ASC
 	`
 	rows, err := r.db.Query(query)
 	if err != nil {

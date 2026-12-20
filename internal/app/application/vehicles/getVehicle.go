@@ -3,7 +3,7 @@ package vehicles
 import (
 	"context"
 	"errors"
-	"shipping-app/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/ports/repository"
 )
 
 var (

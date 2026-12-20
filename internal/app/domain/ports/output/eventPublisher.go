@@ -1,6 +1,6 @@
 package output
 
-import "shipping-app/internal/app/domain/events"
+import "protrack-backend/internal/app/domain/events"
 
 type EventPublisher interface {
 	PublishReportGenerated(event *events.ReportGeneratedEvent) error

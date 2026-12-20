@@ -2,7 +2,7 @@ package repository
 
 import (
 	"context"
-	"shipping-app/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/entities"
 )
 
 type TrackingRepository interface {

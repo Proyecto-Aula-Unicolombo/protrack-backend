@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"fmt"
-	"shipping-app/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/entities"
 
 	"github.com/twpayne/go-geom/encoding/wkb"
 )

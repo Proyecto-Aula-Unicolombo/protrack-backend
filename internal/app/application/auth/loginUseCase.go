@@ -1,10 +1,11 @@
 package auth
 
 import (
+	"database/sql"
 	"errors"
-	"shipping-app/internal/app/domain/ports/repository"
-	"shipping-app/internal/externalServices/auth"
-	"shipping-app/internal/utils"
+	"protrack-backend/internal/app/domain/ports/repository"
+	"protrack-backend/internal/externalServices/auth"
+	"protrack-backend/internal/utils"
 )
 
 type LoginInput struct {
@@ -13,60 +14,72 @@ type LoginInput struct {
 }
 
 type LoginOutput struct {
-	Token string       `json:"token"`
-	User  UserResponse `json:"user"`
+	Token        string       `json:"token"`
+	RefreshToken string       `json:"refresh_token"`
+	User         UserResponse `json:"user"`
 }
 
 type UserResponse struct {
 	ID       uint   `json:"id"`
+	TenantID uint   `json:"tenant_id"`
 	Name     string `json:"name"`
 	LastName string `json:"last_name"`
 	Email    string `json:"email"`
 	Role     string `json:"role"`
 	DriverID *uint  `json:"driver_id,omitempty"`
+	SenderID *uint  `json:"sender_id,omitempty"`
 }
 
 var (
 	ErrInvalidCredentials = errors.New("invalid credentials")
 	ErrEmptyCredentials   = errors.New("email and password are required")
+	ErrInactiveAccount    = errors.New("account is inactive")
 )
 
 type LoginUseCase struct {
 	userRepo   repository.UserRepository
 	driverRepo repository.DriverRepository
 	jwtService *auth.JWTService
+	db         *sql.DB
 }
 
 func NewLoginUseCase(
 	userRepo repository.UserRepository,
 	driverRepo repository.DriverRepository,
 	jwtService *auth.JWTService,
+	db ...*sql.DB,
 ) *LoginUseCase {
+	var conn *sql.DB
+	if len(db) > 0 {
+		conn = db[0]
+	}
 	return &LoginUseCase{
 		userRepo:   userRepo,
 		driverRepo: driverRepo,
 		jwtService: jwtService,
+		db:         conn,
 	}
 }
 
 func (uc *LoginUseCase) Execute(input LoginInput) (*LoginOutput, error) {
-	// Validar input
-	if err := validateLoginInput(input); err != nil {
-		return nil, err
+	if input.Email == "" || input.Password == "" {
+		return nil, ErrEmptyCredentials
 	}
 
-	// Buscar usuario por email
 	user, err := uc.userRepo.GetUserByEmail(input.Email)
 	if err != nil {
 		return nil, ErrInvalidCredentials
 	}
 
-	// Verificar contraseña
 	if !utils.VerifyPassword(input.Password, user.Password) {
 		return nil, ErrInvalidCredentials
 	}
 
-	// Si es conductor, obtener el driver ID
+	tenantID := user.TenantID
+	if tenantID == 0 {
+		tenantID = 1
+	}
+
 	var driverID *uint
 	if user.Role == "driver" {
 		driver, err := uc.driverRepo.GetDriverByUserID(user.ID)
@@ -75,31 +88,36 @@ func (uc *LoginUseCase) Execute(input LoginInput) (*LoginOutput, error) {
 		}
 	}
 
-	// Generar token JWT
-	token, err := uc.jwtService.GenerateToken(user.ID, user.Email, user.Role, driverID)
+	var senderID *uint
+	if user.Role == "sender" && uc.db != nil {
+		var sid uint
+		if err := uc.db.QueryRow(`SELECT id FROM senders WHERE user_id = $1 AND is_active = true LIMIT 1`, user.ID).Scan(&sid); err == nil {
+			senderID = &sid
+		}
+	}
+
+	token, err := uc.jwtService.GenerateTokenWithContext(user.ID, tenantID, user.Email, user.Role, driverID, senderID)
 	if err != nil {
 		return nil, errors.New("error generating token")
 	}
 
-	// Preparar respuesta
-	output := &LoginOutput{
-		Token: token,
+	refreshToken, err := uc.jwtService.GenerateRefreshToken(user.ID, tenantID, user.Email, user.Role, driverID, senderID)
+	if err != nil {
+		return nil, errors.New("error generating refresh token")
+	}
+
+	return &LoginOutput{
+		Token:        token,
+		RefreshToken: refreshToken,
 		User: UserResponse{
 			ID:       user.ID,
+			TenantID: tenantID,
 			Name:     user.Name,
 			LastName: user.LastName,
 			Email:    user.Email,
 			Role:     user.Role,
 			DriverID: driverID,
+			SenderID: senderID,
 		},
-	}
-
-	return output, nil
-}
-
-func validateLoginInput(input LoginInput) error {
-	if input.Email == "" || input.Password == "" {
-		return ErrEmptyCredentials
-	}
-	return nil
+	}, nil
 }

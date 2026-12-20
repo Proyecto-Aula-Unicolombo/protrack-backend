@@ -1,109 +1,126 @@
 package output
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"log"
-	"shipping-app/internal/app/domain/events"
+	"protrack-backend/internal/app/domain/events"
+	"sync"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 const (
-	ReportsExchange    = "reports.exchange"
-	QueueIncidents     = "reports.incidents"
-	QueueDeliveries    = "reports.deliveries"
-	QueueErrorAlerts   = "reports.erros"
+	ExchangeName       = "reports.exchange"
 	DeadletterExchange = "reports.dlx"
+
+	QueueIncidents   = "reports.incidents"
+	QueueDeliveries  = "reports.deliveries"
+	QueueErrorAlerts = "reports.errors"
+	QueueDeadLetter  = "reports.dlq"
+
+	RoutingIncident   = "report.incident"
+	RoutingDelivery   = "report.delivery"
+	RoutingErrorAlert = "report.error"
 )
 
 type EventPublisherRabbitMQ struct {
-	channel *amqp.Channel
+	conn *amqp.Connection
+	ch   *amqp.Channel
+	mu   sync.Mutex
 }
 
-func NewEventPublisherRabbitMQ(ch *amqp.Channel) (*EventPublisherRabbitMQ, error) {
-	publisher := &EventPublisherRabbitMQ{channel: ch}
-	if err := publisher.setupTopology(); err != nil {
-		return nil, fmt.Errorf("setup topologyÑ %w", &err)
+func NewEventPublisherRabbitMQ(conn *amqp.Connection) (*EventPublisherRabbitMQ, error) {
+	ch, err := conn.Channel()
+	if err != nil {
+		return nil, fmt.Errorf("opening publisher channel: %w", err)
 	}
+	pub := &EventPublisherRabbitMQ{conn: conn, ch: ch}
+	if err := pub.setupTopology(); err != nil {
+		_ = ch.Close()
+		return nil, fmt.Errorf("setup topology: %w", err)
+	}
+	return pub, nil
+}
 
-	return publisher, nil
+func (p *EventPublisherRabbitMQ) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ch != nil {
+		_ = p.ch.Close()
+	}
 }
 
 func (p *EventPublisherRabbitMQ) setupTopology() error {
-	// Exchange principal topic
-	if err := p.channel.ExchangeDeclare(
-		ReportsExchange,
-		"topic",
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return fmt.Errorf("declare exchange %w", err)
+	if err := p.ch.ExchangeDeclare(ExchangeName, "topic", true, false, false, false, nil); err != nil {
+		return err
+	}
+	if err := p.ch.ExchangeDeclare(DeadletterExchange, "fanout", true, false, false, false, nil); err != nil {
+		return err
 	}
 
-	// received message that fail
-	if err := p.channel.ExchangeDeclare(
-		DeadletterExchange,
-		"fanout",
-		true, false, false, false, nil,
-	); err != nil {
-		return fmt.Errorf("declare DLX: %w", err)
+	if _, err := p.ch.QueueDeclare(QueueDeadLetter, true, false, false, false, nil); err != nil {
+		return err
+	}
+	if err := p.ch.QueueBind(QueueDeadLetter, "", DeadletterExchange, false, nil); err != nil {
+		return err
 	}
 
-	dqlArgs := amqp.Table{
-		"x-dead-x-exchange": DeadletterExchange,
-		"x-message-ttl":     int64(86400000), // 24h
-	}
-
-	queues := []struct {
-		name       string
+	bindings := []struct {
+		queue      string
 		routingKey string
 	}{
-		{QueueIncidents, events.EventIncidentReport},
-		{QueueDeliveries, events.EventDeliveryReport},
-		{QueueErrorAlerts, events.EventErrorAlert},
+		{QueueIncidents, RoutingIncident},
+		{QueueDeliveries, RoutingDelivery},
+		{QueueErrorAlerts, RoutingErrorAlert},
 	}
 
-	for _, queue := range queues {
-		if _, err := p.channel.QueueDeclare(
-			queue.name,
-			true,
-			false,
-			false,
-			false,
-			dqlArgs,
-		); err != nil {
-			return fmt.Errorf("declare queue [%s]: %w", queue.name, err)
+	for _, b := range bindings {
+		args := amqp.Table{
+			"x-dead-letter-exchange": DeadletterExchange,
 		}
-		if err := p.channel.QueueBind(
-			queue.name,
-			queue.routingKey, // routing key = "report.incident" / "report.delivery" / "report.error"
-			ReportsExchange,
-			false,
-			nil,
-		); err != nil {
-			return fmt.Errorf("bind queue [%s]: %w", queue.name, err)
+		if _, err := p.ch.QueueDeclare(b.queue, true, false, false, false, args); err != nil {
+			return err
+		}
+		if err := p.ch.QueueBind(b.queue, b.routingKey, ExchangeName, false, nil); err != nil {
+			return err
 		}
 	}
 
-	log.Printf("[RABBITMQ] Exchange: %s | Colas: %s, %s, %s",
-		ReportsExchange, QueueIncidents, QueueDeliveries, QueueErrorAlerts)
 	return nil
-
 }
 
-func (p *EventPublisherRabbitMQ) publish(routingKey string, payload any) error {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("marashal payload: %w", err)
+func (p *EventPublisherRabbitMQ) PublishReportGenerated(evt *events.ReportGeneratedEvent) error {
+	routingKey := RoutingDelivery
+	if evt.EventType == events.EventIncidentReport {
+		routingKey = RoutingIncident
 	}
+	body, err := json.Marshal(evt)
+	if err != nil {
+		return fmt.Errorf("error serializando reporte: %w", err)
+	}
+	return p.PublishRaw(routingKey, body)
+}
 
-	return p.channel.Publish(
-		ReportsExchange,
+func (p *EventPublisherRabbitMQ) PublishErrorAlert(evt *events.ErrorAlertEvent) error {
+	body, err := json.Marshal(evt)
+	if err != nil {
+		return fmt.Errorf("error serializando alerta: %w", err)
+	}
+	return p.PublishRaw(RoutingErrorAlert, body)
+}
+
+func (p *EventPublisherRabbitMQ) PublishRaw(routingKey string, body []byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	return p.ch.PublishWithContext(
+		ctx,
+		ExchangeName,
 		routingKey,
 		false,
 		false,
@@ -114,21 +131,4 @@ func (p *EventPublisherRabbitMQ) publish(routingKey string, payload any) error {
 			Body:         body,
 		},
 	)
-}
-
-func (p *EventPublisherRabbitMQ) PublishReportGenerated(evt *events.ReportGeneratedEvent) error {
-	log.Printf("[RABBITMQ]  [%s] pkg#%d → sender: %s", evt.EventType, evt.PackageID, evt.SenderEmail)
-	if err := p.publish(evt.EventType, evt); err != nil {
-		return fmt.Errorf("publish report pkg#%d: %w", evt.PackageID, err)
-	}
-	return nil
-}
-
-func (p *EventPublisherRabbitMQ) PublishErrorAlert(evt *events.ErrorAlertEvent) error {
-	log.Printf("[RABBITMQ] [error] pkg#%d: %s", evt.PackageID, evt.Reason)
-	if err := p.publish(evt.EventType, evt); err != nil {
-		return fmt.Errorf("publish error alert pkg#%d: %w", evt.PackageID, err)
-	}
-
-	return nil
 }

@@ -4,8 +4,8 @@ import (
 	"errors"
 	"log"
 
-	"shipping-app/internal/app/application/orders"
-	"shipping-app/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/application/orders"
+	"protrack-backend/internal/app/domain/ports/repository"
 
 	"github.com/gofiber/fiber/v3"
 )

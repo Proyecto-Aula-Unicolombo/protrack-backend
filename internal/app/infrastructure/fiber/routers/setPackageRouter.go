@@ -2,14 +2,15 @@ package routers
 
 import (
 	"database/sql"
-	usepackages "shipping-app/internal/app/application/UsePackages"
-	"shipping-app/internal/app/infrastructure/adapters"
-	"shipping-app/internal/app/infrastructure/fiber/handlers/handlerpackages"
+	usepackages "protrack-backend/internal/app/application/UsePackages"
+	"protrack-backend/internal/app/infrastructure/adapters"
+	"protrack-backend/internal/app/infrastructure/fiber/handlers/handlerpackages"
+	"protrack-backend/internal/middleware"
 
 	"github.com/gofiber/fiber/v3"
 )
 
-func SetPackageRouter(api fiber.Router, db *sql.DB) {
+func SetPackageRouter(router fiber.Router, db *sql.DB) {
 	addressPackage := adapters.NewAddressPackageRepositoryPostgres(db)
 	comercialInformation := adapters.NewComercialInformationRepositoryPostgres(db)
 	senderRepo := adapters.NewSenderRepositoryPostgres(db)
@@ -17,17 +18,25 @@ func SetPackageRouter(api fiber.Router, db *sql.DB) {
 	repoPackage := adapters.NewPackageRepositoryPostgres(db)
 	infoDeliveryRepo := adapters.NewInformationDeliveryRepositoryPostgres(db)
 
-	consultPackageUseCase := usepackages.NewConsultPackageUseCase(repoPackage, addressPackage, comercialInformation, senderRepo, receiverRepo, infoDeliveryRepo)
+	consultPackageUseCase := usepackages.NewConsultPackageUseCase(
+		repoPackage, addressPackage, comercialInformation,
+		senderRepo, receiverRepo, infoDeliveryRepo,
+	)
 	listPackagesUseCase := usepackages.NewListPackagesUseCase(
 		repoPackage, addressPackage, comercialInformation,
 		senderRepo, receiverRepo,
 	)
-	listPackagesToCreateOrderUseCase := usepackages.NewListPackagesToCreateOrderUseCase(
+	listPkgToCreateOrderUC := usepackages.NewListPackagesToCreateOrderUseCase(
 		repoPackage, addressPackage, receiverRepo,
 	)
-	packageHandler := handlerpackages.NewPackageHandler(nil, nil, consultPackageUseCase, listPackagesUseCase, listPackagesToCreateOrderUseCase)
 
-	api.Get("/packages", packageHandler.ListPackages)
-	api.Get("/packages/to-create-order", packageHandler.ListPackagesToCreateOrder)
-	api.Get("/packages/:id", packageHandler.ConsultPackageByID)
+	packageHandler := handlerpackages.NewPackageHandler(
+		nil, nil, consultPackageUseCase, listPackagesUseCase, listPkgToCreateOrderUC, db,
+	)
+
+	packages := router.Group("/packages")
+	packages.Get("/to-create-order", middleware.RequireRoles("admin", "coord"), packageHandler.ListPackagesToCreateOrder)
+	packages.Get("/", middleware.RequireRoles("admin", "coord", "sender"), packageHandler.ListPackages)
+	packages.Get("/:id", middleware.RequireRoles("admin", "coord", "driver", "sender"), packageHandler.ConsultPackageByID)
+	packages.Patch("/:id/payment", middleware.RequireRoles("admin", "coord"), packageHandler.UpdatePackagePayment)
 }

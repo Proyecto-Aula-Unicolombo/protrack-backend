@@ -3,7 +3,7 @@ package usepackages
 import (
 	"context"
 	"errors"
-	"shipping-app/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/entities"
 )
 
 var (

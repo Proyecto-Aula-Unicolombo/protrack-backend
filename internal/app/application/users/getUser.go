@@ -2,8 +2,8 @@ package users
 
 import (
 	"errors"
-	"shipping-app/internal/app/application/users/drivers"
-	"shipping-app/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/application/users/drivers"
+	"protrack-backend/internal/app/domain/ports/repository"
 )
 
 var (

@@ -366,7 +366,7 @@ DATABASE_URL=postgresql://user:pass@localhost:5432/shipping_db
 
 3. **Ejecutar servidor**
 ```bash
-cd shipping-app-backend
+cd protrack-backend
 go run main.go
 # Servidor en http://localhost:8080
 # WebSocket en ws://localhost:8080/api/v1/ws

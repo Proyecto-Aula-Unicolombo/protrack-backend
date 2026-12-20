@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"shipping-app/internal/app/domain/entities"
-	"shipping-app/internal/app/domain/ports/repository"
-	"shipping-app/internal/utils"
+	"protrack-backend/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/ports/repository"
+	"protrack-backend/internal/utils"
 )
 
 type CreateUserInput struct {

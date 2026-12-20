@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"shipping-app/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/entities"
 )
 
 type DriverRepositoryAdapter struct {
@@ -198,18 +198,24 @@ func (r *DriverRepositoryAdapter) UpdateDriverStatus(driverID uint, isActive boo
 
 func (r *DriverRepositoryAdapter) ListDriversUnassigned() ([]*entities.Driver, error) {
 	query := `
-		SELECT 
+		SELECT
 			d.id,
 			u.name,
 			u.lastname,
 			d.license
-			FROM drivers d
-			JOIN users u ON d.iduser = u.id
-			WHERE d.is_active = false
+		FROM drivers d
+		JOIN users u ON d.iduser = u.id
+		WHERE d.is_active = true
+		  AND NOT EXISTS (
+			SELECT 1 FROM orders o
+			WHERE o.iddriver = d.id
+			  AND o.status IN ('asignada', 'en camino')
+		  )
+		ORDER BY d.id ASC
 	`
 	rows, err := r.db.Query(query)
 	if err != nil {
-		return nil, fmt.Errorf("error to get drivers")
+		return nil, fmt.Errorf("error to get drivers: %w", err)
 	}
 	defer rows.Close()
 

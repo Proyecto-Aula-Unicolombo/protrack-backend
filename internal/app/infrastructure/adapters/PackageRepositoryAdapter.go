@@ -8,8 +8,8 @@ import (
 	"log"
 	"strings"
 
-	"shipping-app/internal/app/domain/entities"
-	"shipping-app/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/ports/repository"
 
 	"github.com/lib/pq"
 )
@@ -373,7 +373,7 @@ func isDuplicatePackageError(err error) bool {
 }
 
 func (r *PackageRepositoryPostgres) UnassignPackagesFromOrder(ctx context.Context, tx *sql.Tx, orderID uint) error {
-	query := `UPDATE packages SET idorder = NULL WHERE idorder = $1`
+	query := `UPDATE packages SET idorder = NULL, status = 'pendiente', updated_at = CURRENT_TIMESTAMP WHERE idorder = $1 AND status IN ('asignado', 'pendiente')`
 
 	var err error
 	if tx != nil {
@@ -406,7 +406,7 @@ func (r *PackageRepositoryPostgres) UpdatePackageStatusDelivery(ctx context.Cont
 }
 
 func (r *PackageRepositoryPostgres) CountPackagesToCreateOrder(ctx context.Context) (int64, error) {
-	query := `SELECT COUNT(*) FROM packages WHERE status NOT IN ('entregado', 'incidente', 'asignado')`
+	query := `SELECT COUNT(*) FROM packages WHERE status = 'pendiente' AND idorder IS NULL`
 	var count int64
 	if err := r.db.QueryRowContext(ctx, query).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count packages: %w", err)

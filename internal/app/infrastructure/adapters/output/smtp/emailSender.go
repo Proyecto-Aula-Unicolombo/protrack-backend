@@ -2,13 +2,17 @@ package smtp
 
 import (
 	"bytes"
+	"crypto/tls"
 	"embed"
 	"fmt"
 	"html/template"
 	"log"
+	"net"
 	"net/smtp"
-	"shipping-app/internal/app/domain/events"
-	"shipping-app/internal/app/infrastructure/config"
+	"protrack-backend/internal/app/domain/events"
+	"protrack-backend/internal/app/infrastructure/config"
+	"strings"
+	"time"
 )
 
 type EmailSender struct {
@@ -20,15 +24,15 @@ type EmailSender struct {
 var templateFiles embed.FS
 
 func NewEmailSender(cfg *config.SMTPConfig) (*EmailSender, error) {
-	fiels := map[string]string{
+	files := map[string]string{
 		"incident":    "templates/incident.html",
 		"delivery":    "templates/delivery.html",
 		"error_alert": "templates/errorAlert.html",
 		"coordinator": "templates/coordinator.html",
 	}
 
-	parsed := make(map[string]*template.Template, len(fiels))
-	for name, path := range fiels {
+	parsed := make(map[string]*template.Template, len(files))
+	for name, path := range files {
 		t, err := template.ParseFS(templateFiles, path)
 		if err != nil {
 			return nil, fmt.Errorf("cargar template [%s]: %w", name, err)
@@ -45,12 +49,15 @@ func (e *EmailSender) SendIncidentReport(evt *events.ReportGeneratedEvent) error
 		return err
 	}
 
-	subject := fmt.Sprintf("Reporte de incidente - Paquete %s", evt.NumPackage)
+	subject := fmt.Sprintf("ProTrack | Reporte de Incidente - Guía %s", evt.NumPackage)
 	if err := e.sendMail(evt.SenderEmail, subject, html); err != nil {
 		return err
 	}
 
-	return e.SendCoordinatorCopy(evt)
+	if evt.CoordinatorEmail != "" && evt.CoordinatorEmail != evt.SenderEmail {
+		_ = e.SendCoordinatorCopy(evt)
+	}
+	return nil
 }
 
 func (e *EmailSender) SendDeliveryReport(evt *events.ReportGeneratedEvent) error {
@@ -58,25 +65,35 @@ func (e *EmailSender) SendDeliveryReport(evt *events.ReportGeneratedEvent) error
 	if err != nil {
 		return err
 	}
-	subject := fmt.Sprintf("Reporte de Entegra - Paquete %s", evt.NumPackage)
+
+	subject := fmt.Sprintf("ProTrack | Comprobante de Entrega (POD) - Guía %s", evt.NumPackage)
 	if err := e.sendMail(evt.SenderEmail, subject, html); err != nil {
 		return err
 	}
 
-	return e.SendCoordinatorCopy(evt)
+	if evt.CoordinatorEmail != "" && evt.CoordinatorEmail != evt.SenderEmail {
+		_ = e.SendCoordinatorCopy(evt)
+	}
+	return nil
 }
 
 func (e *EmailSender) SendCoordinatorCopy(evt *events.ReportGeneratedEvent) error {
+	if strings.TrimSpace(evt.CoordinatorEmail) == "" {
+		return nil
+	}
 	html, err := e.render("coordinator", evt)
 	if err != nil {
 		return err
 	}
 
-	subject := fmt.Sprintf("Report Paquete %s ---%s", evt.NumPackage, evt.Status)
+	subject := fmt.Sprintf("ProTrack | Copia Coordinador - Guía %s (%s)", evt.NumPackage, evt.Status)
 	return e.sendMail(evt.CoordinatorEmail, subject, html)
 }
 
 func (e *EmailSender) SendErrorAlert(evt *events.ReportGeneratedEvent, reason string) error {
+	if strings.TrimSpace(evt.CoordinatorEmail) == "" {
+		return fmt.Errorf("coordinator email vacío para alerta pkg#%d", evt.PackageID)
+	}
 	type alertData struct {
 		*events.ReportGeneratedEvent
 		Reason string
@@ -87,8 +104,13 @@ func (e *EmailSender) SendErrorAlert(evt *events.ReportGeneratedEvent, reason st
 		return err
 	}
 
-	subject := fmt.Sprintf("Error en reporte --- pkg#%d | %s", evt.PackageID, reason)
+	subject := fmt.Sprintf("ProTrack | Alerta de Error en Reporte - Paquete #%d", evt.PackageID)
 	return e.sendMail(evt.CoordinatorEmail, subject, html)
+}
+
+// SendRawHTML allows omnichannel notifications and driver onboarding emails.
+func (e *EmailSender) SendRawHTML(to, subject, htmlBody string) error {
+	return e.sendMail(to, subject, htmlBody)
 }
 
 func (e *EmailSender) render(name string, data any) (string, error) {
@@ -100,11 +122,23 @@ func (e *EmailSender) render(name string, data any) (string, error) {
 	if err := tmpl.Execute(&buf, data); err != nil {
 		return "", fmt.Errorf("ejecutar template [%s]: %w", name, err)
 	}
-
 	return buf.String(), nil
 }
 
+func sanitizeHeader(v string) string {
+	v = strings.ReplaceAll(v, "\r", "")
+	v = strings.ReplaceAll(v, "\n", " ")
+	return strings.TrimSpace(v)
+}
+
 func (e *EmailSender) sendMail(to, subject, htmlBody string) error {
+	to = sanitizeHeader(to)
+	subject = sanitizeHeader(subject)
+	from := sanitizeHeader(e.cfg.From)
+	if to == "" {
+		return fmt.Errorf("destinatario SMTP vacío")
+	}
+
 	msg := fmt.Sprintf(
 		"From: %s\r\n"+
 			"To: %s\r\n"+
@@ -112,20 +146,53 @@ func (e *EmailSender) sendMail(to, subject, htmlBody string) error {
 			"MIME-Version: 1.0\r\n"+
 			"Content-Type: text/html; charset=UTF-8\r\n\r\n"+
 			"%s",
-		e.cfg.From, to, subject, htmlBody,
+		from, to, subject, htmlBody,
 	)
 
 	addr := fmt.Sprintf("%s:%d", e.cfg.Host, e.cfg.Port)
-	var auth smtp.Auth
+	conn, err := net.DialTimeout("tcp", addr, 15*time.Second)
+	if err != nil {
+		return fmt.Errorf("smtp dial %s: %w", addr, err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+
+	client, err := smtp.NewClient(conn, e.cfg.Host)
+	if err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("smtp client: %w", err)
+	}
+	defer client.Close()
+
+	if ok, _ := client.Extension("STARTTLS"); ok {
+		tlsCfg := &tls.Config{ServerName: e.cfg.Host}
+		_ = client.StartTLS(tlsCfg)
+	}
+
 	if e.cfg.User != "" {
-		auth = smtp.PlainAuth("", e.cfg.User, e.cfg.Password, e.cfg.Host)
+		auth := smtp.PlainAuth("", e.cfg.User, e.cfg.Password, e.cfg.Host)
+		if err := client.Auth(auth); err != nil {
+			return fmt.Errorf("smtp auth: %w", err)
+		}
 	}
 
-	if err := smtp.SendMail(addr, auth, e.cfg.From, []string{to}, []byte(msg)); err != nil {
-		return fmt.Errorf("smtp.SendMail a %s: %w", to, err)
+	if err := client.Mail(from); err != nil {
+		return fmt.Errorf("smtp MAIL FROM: %w", err)
 	}
+	if err := client.Rcpt(to); err != nil {
+		return fmt.Errorf("smtp RCPT TO %s: %w", to, err)
+	}
+	w, err := client.Data()
+	if err != nil {
+		return fmt.Errorf("smtp DATA: %w", err)
+	}
+	if _, err := w.Write([]byte(msg)); err != nil {
+		return fmt.Errorf("smtp write: %w", err)
+	}
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("smtp close data: %w", err)
+	}
+	_ = client.Quit()
 
-	log.Println("[SMTP] sent to %s | %s ", to, subject)
-
+	log.Printf("[SMTP] Enviado a %s | %s", to, subject)
 	return nil
 }

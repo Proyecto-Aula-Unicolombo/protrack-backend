@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 
-	"shipping-app/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/entities"
 )
 
 type AddressPackageRepository interface {

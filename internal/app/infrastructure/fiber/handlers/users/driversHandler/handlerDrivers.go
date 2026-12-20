@@ -2,9 +2,9 @@ package drivershandler
 
 import (
 	"errors"
-	"shipping-app/internal/app/application/users"
-	"shipping-app/internal/app/application/users/drivers"
-	"shipping-app/internal/utils"
+	"protrack-backend/internal/app/application/users/drivers"
+	"protrack-backend/internal/middleware"
+	"protrack-backend/internal/utils"
 	"strconv"
 
 	"github.com/gofiber/fiber/v3"
@@ -14,6 +14,7 @@ type CreateDriverRequest struct {
 	Name        string `json:"name"`
 	LastName    string `json:"last_name"`
 	Email       string `json:"email"`
+	Password    string `json:"password,omitempty"`
 	PhoneNumber string `json:"phone_number"`
 	NumLicence  string `json:"num_licence"`
 }
@@ -51,25 +52,28 @@ func (h *HandlerDrivers) CreateDriver(ctx fiber.Ctx) error {
 	var req CreateDriverRequest
 	if err := ctx.Bind().Body(&req); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
-			Error:   "Bad Request",
-			Message: "Invalid request body",
+			Error:   "bad_request",
+			Message: "Cuerpo de petición inválido",
 		})
 	}
 
-	input := drivers.CreateDriverInput{
+	out, err := h.createDriverUseCase.Execute(ctx.Context(), drivers.CreateDriverInput{
 		Name:       req.Name,
 		LastName:   req.LastName,
 		Email:      req.Email,
+		Password:   req.Password,
 		Phone:      req.PhoneNumber,
 		NumLicence: req.NumLicence,
-	}
-
-	if err := h.createDriverUseCase.Execute(ctx.Context(), input); err != nil {
+	})
+	if err != nil {
 		return h.handleError(ctx, err)
 	}
 
 	return ctx.Status(fiber.StatusCreated).JSON(fiber.Map{
-		"message": "Driver created successfully",
+		"message":            "Conductor creado correctamente",
+		"user_id":            out.UserID,
+		"email":              out.Email,
+		"temporary_password": out.TemporaryPassword,
 	})
 }
 
@@ -77,17 +81,15 @@ func (h *HandlerDrivers) ListDrivers(ctx fiber.Ctx) error {
 	params := utils.GetPaginationParams(ctx)
 	nameORLastName := ctx.Query("name_or_lastname")
 
-	input := drivers.ListDriverInput{
+	driversOutput, total, err := h.ListDriversUseCase.Execute(drivers.ListDriverInput{
 		Limit:          params.Limit,
 		Offset:         params.Offset,
 		NameOrLastName: nameORLastName,
-	}
-
-	driversOutput, total, err := h.ListDriversUseCase.Execute(input)
+	})
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
 			Error:   "internal_error",
-			Message: "Error al listar drivers",
+			Message: "Error al listar conductores",
 		})
 	}
 
@@ -95,33 +97,42 @@ func (h *HandlerDrivers) ListDrivers(ctx fiber.Ctx) error {
 		driversOutput = []*drivers.ListDriverOutput{}
 	}
 
-	response := utils.NewPaginationResponse(driversOutput, int(total), params.Page, params.Limit)
-
-	return ctx.JSON(response)
+	return ctx.JSON(utils.NewPaginationResponse(driversOutput, int(total), params.Page, params.Limit))
 }
 
 func (h *HandlerDrivers) GetDriverByID(ctx fiber.Ctx) error {
-	idstr := ctx.Params("id")
-	id, err := strconv.Atoi(idstr)
-	if err != nil {
+	id, err := strconv.ParseUint(ctx.Params("id"), 10, 32)
+	if err != nil || id == 0 {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
 			Error:   "invalid_id",
-			Message: "El ID debe ser un número válido",
+			Message: "El ID debe ser un número entero positivo",
 		})
 	}
+
+	// RN-05: Un conductor solo puede consultar su propio perfil de conductor
+	role := middleware.GetUserRole(ctx)
+	if role == "driver" {
+		did := middleware.GetDriverID(ctx)
+		if did == nil || *did != uint(id) {
+			return ctx.Status(fiber.StatusForbidden).JSON(ErrorResponse{
+				Error:   "forbidden",
+				Message: "Solo puedes consultar tu propio perfil de conductor",
+			})
+		}
+	}
+
 	driverOutput, err := h.GetDriverByIdUseCase.Execute(ctx.Context(), uint(id))
 	if err != nil {
 		if errors.Is(err, drivers.ErrNotFound) {
 			return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{
 				Error:   "not_found",
-				Message: "Driver not found",
-			})
-		} else {
-			return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
-				Error:   "internal_server_error",
-				Message: "Could not retrieve driver",
+				Message: "Conductor no encontrado",
 			})
 		}
+		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
+			Error:   "internal_server_error",
+			Message: "No se pudo consultar el conductor",
+		})
 	}
 
 	return ctx.Status(fiber.StatusOK).JSON(driverOutput)
@@ -134,16 +145,15 @@ func (h *HandlerDrivers) UpdateStatusDriver(ctx fiber.Ctx) error {
 	if err := ctx.Bind().Body(&req); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
 			Error:   "invalid_request",
-			Message: "Invalid request body",
+			Message: "Cuerpo de petición inválido",
 		})
 	}
 
-	idstr := ctx.Params("id")
-	id, err := strconv.Atoi(idstr)
-	if err != nil {
+	id, err := strconv.ParseUint(ctx.Params("id"), 10, 32)
+	if err != nil || id == 0 {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
 			Error:   "invalid_id",
-			Message: "El ID debe ser un número válido",
+			Message: "El ID debe ser un número entero positivo",
 		})
 	}
 
@@ -152,24 +162,23 @@ func (h *HandlerDrivers) UpdateStatusDriver(ctx fiber.Ctx) error {
 	}
 
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
-		"message": "Driver status updated successfully",
+		"message":   "Estado del conductor actualizado correctamente",
+		"is_active": req.IsActive,
 	})
 }
 
 func (h *HandlerDrivers) ListUnassignedDrivers(ctx fiber.Ctx) error {
-	driversOuput, err := h.listDriverUnassignedUseCase.Execute()
+	driversOutput, err := h.listDriverUnassignedUseCase.Execute()
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
 			Error:   "internal_error",
-			Message: "Error al listar conductores",
+			Message: "Error al listar conductores disponibles",
 		})
 	}
-
-	if driversOuput == nil {
-		driversOuput = []*drivers.ListDriverUnassignedOutput{}
+	if driversOutput == nil {
+		driversOutput = []*drivers.ListDriverUnassignedOutput{}
 	}
-
-	return ctx.Status(fiber.StatusOK).JSON(driversOuput)
+	return ctx.Status(fiber.StatusOK).JSON(driversOutput)
 }
 
 func (h *HandlerDrivers) handleError(ctx fiber.Ctx, err error) error {
@@ -179,16 +188,15 @@ func (h *HandlerDrivers) handleError(ctx fiber.Ctx, err error) error {
 			Error:   "invalid_input",
 			Message: err.Error(),
 		})
-
-	case errors.Is(err, users.ErrUserAlreadyExists):
+	case errors.Is(err, drivers.ErrUserAlreadyExists):
 		return ctx.Status(fiber.StatusConflict).JSON(ErrorResponse{
 			Error:   "user_already_exists",
-			Message: "A user with this email already exists",
+			Message: "Ya existe un usuario con este correo electrónico",
 		})
 	default:
 		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
 			Error:   "internal_server_error",
-			Message: "Could not create user",
+			Message: "No se pudo procesar la operación del conductor",
 		})
 	}
 }

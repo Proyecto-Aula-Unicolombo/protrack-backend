@@ -3,9 +3,9 @@ package handlerpackages
 import (
 	"errors"
 	"log"
-	usepackages "shipping-app/internal/app/application/UsePackages"
-	"shipping-app/internal/app/domain/ports/repository"
-	"shipping-app/internal/app/infrastructure/adapters"
+	usepackages "protrack-backend/internal/app/application/UsePackages"
+	"protrack-backend/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/infrastructure/adapters"
 
 	"github.com/gofiber/fiber/v3"
 )
@@ -22,10 +22,15 @@ func (h *PackageHandler) handleErrorCancel(ctx fiber.Ctx, err error) error {
 			"error":   "status_retrieval_error",
 			"message": "Could not retrieve package status",
 		})
+	case errors.Is(err, usepackages.ErrAccessDenied):
+		return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error":   "access_denied",
+			"message": "No tienes permisos para cancelar este paquete",
+		})
 	case errors.Is(err, usepackages.ErrCannotCancel):
 		return ctx.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{
 			"error":   "package_cannot_be_cancelled",
-			"message": "The package cannot be cancelled in its current status",
+			"message": "Solo se pueden cancelar paquetes en estado pendiente",
 		})
 
 	default:
@@ -98,28 +103,27 @@ func (h *PackageHandler) handleErrorCreate(ctx fiber.Ctx, err error) error {
 }
 
 func (h *PackageHandler) handleErrorConsultOrList(c fiber.Ctx, err error) error {
-	switch err {
-	case usepackages.ErrInvalidSearchCriteria:
+	switch {
+	case errors.Is(err, usepackages.ErrInvalidSearchCriteria):
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error":   "invalid_search_criteria",
 			"message": err.Error(),
 		})
-	case usepackages.ErrAccessDenied:
+	case errors.Is(err, usepackages.ErrAccessDenied):
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
 			"error":   "access_denied",
 			"message": "You don't have permission to access this package",
 		})
-	case repository.ErrPackageNotFound:
+	case errors.Is(err, repository.ErrPackageNotFound):
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
 			"error":   "package_not_found",
 			"message": "Package not found",
 		})
-	case usepackages.ErrGetRelatedEntities:
+	case errors.Is(err, usepackages.ErrGetRelatedEntities):
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error":   "related_entities_retrieval_error",
 			"message": "Could not retrieve related entities for the package",
 		})
-
 	default:
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error":   "internal_server_error",

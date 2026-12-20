@@ -1,6 +1,6 @@
 package drivers
 
-import "shipping-app/internal/app/domain/ports/repository"
+import "protrack-backend/internal/app/domain/ports/repository"
 
 type UpdateStatusDriverUseCase struct {
 	driverRepo repository.DriverRepository

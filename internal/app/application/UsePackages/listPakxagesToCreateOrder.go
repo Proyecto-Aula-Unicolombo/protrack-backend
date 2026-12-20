@@ -2,8 +2,8 @@ package usepackages
 
 import (
 	"context"
-	related "shipping-app/internal/app/application/UsePackages/related"
-	"shipping-app/internal/app/domain/ports/repository"
+	related "protrack-backend/internal/app/application/UsePackages/related"
+	"protrack-backend/internal/app/domain/ports/repository"
 )
 
 type ListPackagesToCreateOrderInput struct {
@@ -60,11 +60,15 @@ func (uc *ListPackagesToCreateOrderUseCase) Execute(input ListPackagesToCreateOr
 		if err != nil {
 			return nil, 0, err
 		}
+		typePkg := ""
+		if p.TypePackage != nil {
+			typePkg = *p.TypePackage
+		}
 		responsePackage := &ListPackagesToCreateOrderOutput{
 			ID:             p.ID,
 			NumPackage:     p.NumPackage,
 			Status:         p.Status,
-			TypePackage:    *p.TypePackage,
+			TypePackage:    typePkg,
 			AddressPackage: &related.AdressPackageResponse{Origin: addrEntity.Origin, Destination: addrEntity.Destination},
 			Receiver:       &related.ReceiverResponse{Name: receiverEntity.Name, LastName: receiverEntity.LastName, PhoneNumber: receiverEntity.PhoneNumber, Email: receiverEntity.Email},
 		}

@@ -1,6 +1,6 @@
 package vehicles
 
-import "shipping-app/internal/app/domain/ports/repository"
+import "protrack-backend/internal/app/domain/ports/repository"
 
 type ListUnassignedVehiclesOutput struct {
 	ID          uint

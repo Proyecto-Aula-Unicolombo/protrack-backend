@@ -2,9 +2,10 @@ package users
 
 import (
 	"errors"
-	"shipping-app/internal/app/application/users"
-	"shipping-app/internal/app/application/users/drivers"
-	"shipping-app/internal/utils"
+	"protrack-backend/internal/app/application/users"
+	"protrack-backend/internal/app/application/users/drivers"
+	"protrack-backend/internal/middleware"
+	"protrack-backend/internal/utils"
 	"strconv"
 
 	"github.com/gofiber/fiber/v3"
@@ -39,8 +40,8 @@ type HandlerUser struct {
 	createUserUseCase    *users.CreateUserUseCase
 	getUserUseCase       *users.GetUser
 	deleteUserUseCase    *users.DeleteUserUseCase
-	listUsersUseCase     *users.ListUsers        // Tuyo (sin paginación)
-	listUsersPaginatedUC *users.ListUsersUseCase // Del compañero (con paginación)
+	listUsersUseCase     *users.ListUsers
+	listUsersPaginatedUC *users.ListUsersUseCase
 	updateUserUseCase    *users.UpdateUserUseCase
 }
 
@@ -70,6 +71,15 @@ func (h *HandlerUser) CreateUser(ctx fiber.Ctx) error {
 			Message: "invalid request body",
 		})
 	}
+
+	callerRole := middleware.GetUserRole(ctx)
+	if (req.Role == "admin" || req.Role == "superadmin") && callerRole != "admin" && callerRole != "superadmin" {
+		return ctx.Status(fiber.StatusForbidden).JSON(ErrorResponse{
+			Error:   "forbidden",
+			Message: "Solo un administrador puede crear cuentas de administrador",
+		})
+	}
+
 	input := users.CreateUserInput{
 		Name:        req.Name,
 		LastName:    req.LastName,
@@ -84,17 +94,26 @@ func (h *HandlerUser) CreateUser(ctx fiber.Ctx) error {
 		return h.handleError(ctx, err)
 	}
 
-	return ctx.Status(fiber.StatusCreated).JSON(fiber.Map{"message": "user created successfully"})
+	return ctx.Status(fiber.StatusCreated).JSON(fiber.Map{"message": "Usuario creado correctamente"})
 }
 
 func (h *HandlerUser) GetUser(ctx fiber.Ctx) error {
 	idParam := ctx.Params("id")
-
 	id, err := strconv.ParseUint(idParam, 10, 32)
 	if err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
 			Error:   "invalid_id",
 			Message: "El ID debe ser un número válido",
+		})
+	}
+
+	// RN-05: Conductores y remitentes solo consultan su propio perfil
+	callerRole := middleware.GetUserRole(ctx)
+	callerID := middleware.GetUserID(ctx)
+	if callerRole != "admin" && callerRole != "superadmin" && callerRole != "coord" && uint(id) != callerID {
+		return ctx.Status(fiber.StatusForbidden).JSON(ErrorResponse{
+			Error:   "forbidden",
+			Message: "Solo puedes consultar tu propio perfil",
 		})
 	}
 
@@ -116,11 +135,32 @@ func (h *HandlerUser) UpdateUser(ctx fiber.Ctx) error {
 		})
 	}
 
+	callerRole := middleware.GetUserRole(ctx)
+	callerID := middleware.GetUserID(ctx)
+	isPrivileged := callerRole == "admin" || callerRole == "superadmin" || callerRole == "coord"
+	if !isPrivileged && uint(id) != callerID {
+		return ctx.Status(fiber.StatusForbidden).JSON(ErrorResponse{
+			Error:   "forbidden",
+			Message: "Solo puedes actualizar tu propio perfil",
+		})
+	}
+
 	var req UpdateUserRequest
 	if err := ctx.Bind().Body(&req); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
 			Error:   "invalid_request",
 			Message: "Cuerpo de petición inválido",
+		})
+	}
+
+	// Prevent self-escalation of role
+	roleToSet := req.Role
+	if !isPrivileged {
+		roleToSet = ""
+	} else if (roleToSet == "admin" || roleToSet == "superadmin") && callerRole != "admin" && callerRole != "superadmin" {
+		return ctx.Status(fiber.StatusForbidden).JSON(ErrorResponse{
+			Error:   "forbidden",
+			Message: "Solo un administrador puede asignar rol administrador",
 		})
 	}
 
@@ -130,19 +170,15 @@ func (h *HandlerUser) UpdateUser(ctx fiber.Ctx) error {
 		LastName: req.LastName,
 		Email:    req.Email,
 		Password: req.Password,
-		Role:     req.Role,
+		Role:     roleToSet,
 		Driver: drivers.DriverUpdateDTO{
 			PhoneNumber: req.PhoneNumber,
 			LicenseNo:   req.NumLicence,
 		},
 	}
 
-	err = h.updateUserUseCase.Execute(ctx, input)
-	if err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
-			Error:   "update_failed",
-			Message: err.Error(),
-		})
+	if err := h.updateUserUseCase.Execute(ctx, input); err != nil {
+		return h.handleError(ctx, err)
 	}
 
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
@@ -152,7 +188,6 @@ func (h *HandlerUser) UpdateUser(ctx fiber.Ctx) error {
 
 func (h *HandlerUser) DeleteUser(ctx fiber.Ctx) error {
 	idParam := ctx.Params("id")
-
 	id, err := strconv.ParseUint(idParam, 10, 32)
 	if err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
@@ -161,18 +196,24 @@ func (h *HandlerUser) DeleteUser(ctx fiber.Ctx) error {
 		})
 	}
 
-	err = h.deleteUserUseCase.Execute(ctx, uint(id))
-	if err != nil {
+	if uint(id) == middleware.GetUserID(ctx) {
+		return ctx.Status(fiber.StatusConflict).JSON(ErrorResponse{
+			Error:   "cannot_delete_self",
+			Message: "No puedes eliminar tu propia cuenta",
+		})
+	}
+
+	if err := h.deleteUserUseCase.Execute(ctx, uint(id)); err != nil {
 		return h.handleDeleteUserError(ctx, err)
 	}
 
-	return ctx.Status(fiber.StatusNoContent).JSON(fiber.Map{
+	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
 		"message": "Usuario eliminado correctamente",
 	})
 }
 
 func (h *HandlerUser) ListUsersSimple(ctx fiber.Ctx) error {
-	users, err := h.listUsersUseCase.Execute()
+	usersList, err := h.listUsersUseCase.Execute()
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
 			Error:   "internal_error",
@@ -181,8 +222,8 @@ func (h *HandlerUser) ListUsersSimple(ctx fiber.Ctx) error {
 	}
 
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
-		"data":  users,
-		"total": len(users),
+		"data":  usersList,
+		"total": len(usersList),
 	})
 }
 
@@ -191,90 +232,60 @@ func (h *HandlerUser) ListUsersPaginated(ctx fiber.Ctx) error {
 	nameOrLastname := ctx.Query("name_or_last_name")
 	role := ctx.Query("role")
 
-	input := users.ListUserInput{
+	usersOutputs, total, err := h.listUsersPaginatedUC.Execute(users.ListUserInput{
 		Limit:          params.Limit,
 		Offset:         params.Offset,
 		NameOrLastname: nameOrLastname,
 		Role:           role,
-	}
-
-	usersOuputs, total, err := h.listUsersPaginatedUC.Execute(input)
+	})
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
 			Error:   "internal_error",
 			Message: "Error al listar usuarios",
 		})
 	}
-	if usersOuputs == nil {
-		usersOuputs = []*users.ListUserOutput{}
+	if usersOutputs == nil {
+		usersOutputs = []*users.ListUserOutput{}
 	}
 
-	response := utils.NewPaginationResponse(usersOuputs, int(total), params.Page, params.Limit)
-
-	return ctx.JSON(response)
+	return ctx.JSON(utils.NewPaginationResponse(usersOutputs, int(total), params.Page, params.Limit))
 }
 
 func (h *HandlerUser) handleGetUserError(ctx fiber.Ctx, err error) error {
 	switch {
 	case errors.Is(err, users.ErrUserNotFound):
-		return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{
-			Error:   "user_not_found",
-			Message: "Usuario no registrado",
-		})
+		return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{Error: "user_not_found", Message: "Usuario no registrado"})
 	case errors.Is(err, users.ErrInvalidID):
-		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
-			Error:   "invalid_id",
-			Message: "ID inválido",
-		})
+		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{Error: "invalid_id", Message: "ID inválido"})
 	default:
-		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
-			Error:   "internal_error",
-			Message: "Error al consultar usuario",
-		})
+		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{Error: "internal_error", Message: "Error al consultar usuario"})
 	}
 }
 
 func (h *HandlerUser) handleDeleteUserError(ctx fiber.Ctx, err error) error {
 	switch {
 	case errors.Is(err, users.ErrUserNotFound):
-		return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{
-			Error:   "user_not_found",
-			Message: "Usuario no registrado",
-		})
+		return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{Error: "user_not_found", Message: "Usuario no registrado"})
+	case errors.Is(err, users.ErrUserHasActiveOrders):
+		return ctx.Status(fiber.StatusConflict).JSON(ErrorResponse{Error: "user_has_active_orders", Message: err.Error()})
 	default:
-		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
-			Error:   "internal_error",
-			Message: "Error al eliminar usuario",
-		})
+		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{Error: "internal_error", Message: "Error al eliminar usuario"})
 	}
 }
 
 func (h *HandlerUser) handleError(ctx fiber.Ctx, err error) error {
 	switch {
-	case errors.Is(err, users.ErrInvalidInput):
-		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
-			Error:   "invalid_input",
-			Message: err.Error(),
-		})
+	case errors.Is(err, users.ErrUserNotFound):
+		return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{Error: "user_not_found", Message: "Usuario no registrado"})
+	case errors.Is(err, users.ErrInvalidInput), errors.Is(err, users.ErrInvalidID):
+		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{Error: "invalid_input", Message: err.Error()})
 	case errors.Is(err, users.ErrPasswordTooShort):
-		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
-			Error:   "password_too_short",
-			Message: err.Error(),
-		})
+		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{Error: "password_too_short", Message: err.Error()})
 	case errors.Is(err, users.ErrInvalidRole):
-		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
-			Error:   "invalid_role",
-			Message: err.Error(),
-		})
+		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{Error: "invalid_role", Message: err.Error()})
 	case errors.Is(err, users.ErrUserAlreadyExists):
-		return ctx.Status(fiber.StatusConflict).JSON(ErrorResponse{
-			Error:   "user_already_exists",
-			Message: "A user with this email already exists",
-		})
+		return ctx.Status(fiber.StatusConflict).JSON(ErrorResponse{Error: "user_already_exists", Message: "Ya existe un usuario con este correo electrónico"})
 	default:
-		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
-			Error:   "internal_server_error",
-			Message: "Could not create user",
-		})
+		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{Error: "internal_server_error", Message: "No se pudo procesar la operación de usuario"})
 	}
 }

@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"log"
 
-	"shipping-app/internal/app/domain/entities"
-	"shipping-app/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/ports/repository"
 )
 
 type InformationDeliveryRepositoryPostgres struct {

@@ -3,8 +3,10 @@ package vehicles
 import (
 	"context"
 	"errors"
-	"shipping-app/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/ports/repository"
 )
+
+var ErrVehicleInActiveOrder = errors.New("no se pueden modificar campos críticos de un vehículo con órdenes activas")
 
 type UpdateVehicleUseCase struct {
 	repo repository.VehicleRepository
@@ -25,12 +27,25 @@ type UpdateVehicleInput struct {
 
 func (uc *UpdateVehicleUseCase) Execute(ctx context.Context, input UpdateVehicleInput) error {
 	if input.ID == 0 {
-		return errors.New("ID inválido")
+		return ErrInvalidID
 	}
 
 	existingVehicle, err := uc.repo.GetByID(ctx, input.ID)
 	if err != nil {
-		return errors.New("vehículo no encontrado")
+		return ErrVehicleNotFound
+	}
+
+	// RN-25: No modificar placa ni tipo de vehículo si está vinculado a una orden activa
+	changingCritical := (input.Plate != "" && input.Plate != existingVehicle.Plate) ||
+		(input.VehicleType != "" && input.VehicleType != existingVehicle.VehicleType)
+	if changingCritical {
+		hasActive, err := uc.repo.HasActiveVehicleInOrder(ctx, input.ID)
+		if err != nil {
+			return err
+		}
+		if hasActive {
+			return ErrVehicleInActiveOrder
+		}
 	}
 
 	if input.Plate != "" {

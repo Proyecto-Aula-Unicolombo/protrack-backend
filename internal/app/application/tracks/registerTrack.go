@@ -3,8 +3,8 @@ package tracks
 import (
 	"context"
 	"errors"
-	"shipping-app/internal/app/domain/entities"
-	"shipping-app/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/ports/repository"
 	"time"
 
 	"github.com/twpayne/go-geom"

@@ -4,6 +4,7 @@ import "time"
 
 type Package struct {
 	ID                     uint
+	TenantID               uint
 	NumPackage             string
 	Status                 string
 	DescriptionContent     *string
@@ -12,6 +13,11 @@ type Package struct {
 	DeclaredValue          *float64
 	TypePackage            *string
 	IsFragile              bool
+	Priority               string
+	EstimatedDeliveryAt    *time.Time
+	DeliveredAt            *time.Time
+	ExternalSource         *string
+	ExternalOrderID        *string
 	CreatedAt              time.Time
 	UpdatedAt              *time.Time
 	AddressPackageID       uint

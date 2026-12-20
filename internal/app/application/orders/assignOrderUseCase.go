@@ -2,11 +2,12 @@ package orders
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
-	"shipping-app/internal/app/domain/entities"
-	"shipping-app/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/states"
 )
 
 type AssignOrderInput struct {
@@ -16,7 +17,7 @@ type AssignOrderInput struct {
 }
 
 var (
-	ErrOrderCannotBeReassigned = errors.New("order with status 'entregado' cannot be reassigned")
+	ErrOrderCannotBeReassigned = errors.New("una orden entregada o cancelada no puede ser reasignada")
 	ErrOrderNotFound           = errors.New("order not found")
 )
 
@@ -41,25 +42,10 @@ func NewAssignOrderUseCase(
 	}
 }
 
+// Execute performs a true ACID transactional assignment / reassignment (RN-20, RN-21, RN-22).
 func (uc *AssignOrderUseCase) Execute(ctx context.Context, input AssignOrderInput) error {
-	order, err := uc.orderRepo.GetByID(ctx, input.OrderID)
-	if err != nil {
-		return fmt.Errorf("get order: %w", err)
-	}
-	if order == nil {
-		return ErrOrderNotFound
-	}
-
-	if err := uc.validateOrderCanBeAssigned(order); err != nil {
-		return err
-	}
-
-	if err := uc.validateDriverExists(ctx, input.DriverID); err != nil {
-		return err
-	}
-
-	if err := uc.validateVehicleExists(ctx, input.VehicleID); err != nil {
-		return err
+	if input.OrderID == 0 || input.DriverID == 0 || input.VehicleID == 0 {
+		return ErrInvalidOrderInput
 	}
 
 	tx, err := uc.txProvider.BeginTx(ctx)
@@ -73,86 +59,86 @@ func (uc *AssignOrderUseCase) Execute(ctx context.Context, input AssignOrderInpu
 		}
 	}()
 
-	if order.DriverID != nil && *order.DriverID != 0 {
-		if *order.DriverID != input.DriverID {
-			if err := uc.releaseCurrentDriver(*order.DriverID); err != nil {
-				return fmt.Errorf("release current driver: %w", err)
-			}
+	// Lock order row
+	var currentStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM orders WHERE id = $1 FOR UPDATE`, input.OrderID).Scan(&currentStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrOrderNotFound
 		}
+		return fmt.Errorf("lock order: %w", err)
+	}
+	if states.IsOrderTerminal(currentStatus) {
+		return ErrOrderCannotBeReassigned
 	}
 
-	if err := uc.assignNewDriver(input.DriverID); err != nil {
-		return fmt.Errorf("assign new driver: %w", err)
+	// Lock and validate driver availability (RN-21)
+	var driverActive bool
+	if err := tx.QueryRowContext(ctx, `SELECT is_active FROM drivers WHERE id = $1 FOR UPDATE`, input.DriverID).Scan(&driverActive); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDriverNotFound
+		}
+		return fmt.Errorf("lock driver: %w", err)
 	}
-	if err := uc.updateOrderAssignment(ctx, input); err != nil {
+	if !driverActive {
+		return ErrDriverUnavailable
+	}
+	var driverBusy int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM orders
+		WHERE iddriver = $1 AND id <> $2 AND status IN ('asignada', 'en camino')
+	`, input.DriverID, input.OrderID).Scan(&driverBusy); err != nil {
+		return fmt.Errorf("check driver busy: %w", err)
+	}
+	if driverBusy > 0 {
+		return ErrDriverUnavailable
+	}
+
+	// Lock and validate vehicle availability (RN-21)
+	var vehicleActive bool
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(is_active, true) FROM vehicles WHERE id = $1 FOR UPDATE`, input.VehicleID).Scan(&vehicleActive); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrVehicleNotFound
+		}
+		return fmt.Errorf("lock vehicle: %w", err)
+	}
+	if !vehicleActive {
+		return ErrVehicleUnavailable
+	}
+	var vehicleBusy int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM orders
+		WHERE idvehicle = $1 AND id <> $2 AND status IN ('asignada', 'en camino')
+	`, input.VehicleID, input.OrderID).Scan(&vehicleBusy); err != nil {
+		return fmt.Errorf("check vehicle busy: %w", err)
+	}
+	if vehicleBusy > 0 {
+		return ErrVehicleUnavailable
+	}
+
+	nextStatus := currentStatus
+	if currentStatus == states.OrderPending || currentStatus == states.OrderIncident {
+		nextStatus = states.OrderAssigned
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE orders
+		SET iddriver = $1, idvehicle = $2, status = $3, assigned_at = COALESCE(assigned_at, CURRENT_TIMESTAMP)
+		WHERE id = $4
+	`, input.DriverID, input.VehicleID, nextStatus, input.OrderID); err != nil {
 		return fmt.Errorf("update order assignment: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE packages
+		SET status = 'asignado', updated_at = CURRENT_TIMESTAMP
+		WHERE idorder = $1 AND status = 'pendiente'
+	`, input.OrderID); err != nil {
+		return fmt.Errorf("update packages status: %w", err)
 	}
 
 	if err := uc.txProvider.CommitTx(ctx, tx); err != nil {
 		return fmt.Errorf("commit tx: %w", err)
 	}
 	committed = true
-
-	return nil
-}
-
-// validateOrderCanBeAssigned verifica que la orden puede ser asignada o reasignada.
-// Solo las órdenes con estado "entregado" no pueden ser reasignadas.
-func (uc *AssignOrderUseCase) validateOrderCanBeAssigned(order *entities.Order) error {
-	if order.Status == "entregado" {
-		return ErrOrderCannotBeReassigned
-	}
-	return nil
-}
-
-// validateDriverExists verifica que el conductor existe en el sistema.
-func (uc *AssignOrderUseCase) validateDriverExists(ctx context.Context, driverID uint) error {
-	driver, err := uc.driverRepo.GetByID(ctx, driverID)
-	if err != nil {
-		return fmt.Errorf("get driver: %w", err)
-	}
-	if driver == nil {
-		return ErrDriverNotFound
-	}
-	return nil
-}
-
-// validateVehicleExists verifica que el vehículo existe en el sistema.
-func (uc *AssignOrderUseCase) validateVehicleExists(ctx context.Context, vehicleID uint) error {
-	vehicle, err := uc.vehicleRepo.GetByID(ctx, vehicleID)
-	if err != nil {
-		return fmt.Errorf("get vehicle: %w", err)
-	}
-	if vehicle == nil {
-		return ErrVehicleNotFound
-	}
-	return nil
-}
-
-// releaseCurrentDriver marca al conductor actual como disponible (is_busy = false).
-// Esto se llama cuando se reasigna una orden a otro conductor.
-func (uc *AssignOrderUseCase) releaseCurrentDriver(currentDriverID uint) error {
-	if err := uc.driverRepo.UpdateDriverStatus(currentDriverID, false); err != nil {
-		return fmt.Errorf("update current driver status to available: %w", err)
-	}
-	return nil
-}
-
-// assignNewDriver marca al nuevo conductor como ocupado (is_busy = true).
-func (uc *AssignOrderUseCase) assignNewDriver(newDriverID uint) error {
-	if err := uc.driverRepo.UpdateDriverStatus(newDriverID, true); err != nil {
-		return fmt.Errorf("update new driver status to busy: %w", err)
-	}
-	return nil
-}
-
-// updateOrderAssignment actualiza la orden con el nuevo conductor y vehículo.
-// El método AssignDriverAndVehicle ya actualiza el estado a "asignada" automáticamente.
-func (uc *AssignOrderUseCase) updateOrderAssignment(ctx context.Context, input AssignOrderInput) error {
-	// Actualizar conductor y vehículo (esto también actualiza el estado a "asignada")
-	if err := uc.orderRepo.AssignDriverAndVehicle(ctx, input.OrderID, input.DriverID, input.VehicleID); err != nil {
-		return fmt.Errorf("assign driver and vehicle: %w", err)
-	}
-
 	return nil
 }

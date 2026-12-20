@@ -2,9 +2,9 @@ package usepackages
 
 import (
 	"errors"
-	related "shipping-app/internal/app/application/UsePackages/related"
-	"shipping-app/internal/app/domain/entities"
-	"shipping-app/internal/app/domain/ports/repository"
+	related "protrack-backend/internal/app/application/UsePackages/related"
+	"protrack-backend/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/ports/repository"
 	"time"
 )
 

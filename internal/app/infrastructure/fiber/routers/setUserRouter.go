@@ -2,41 +2,44 @@ package routers
 
 import (
 	"database/sql"
-
-	application "shipping-app/internal/app/application/users"
-	"shipping-app/internal/app/infrastructure/adapters"
-	handler "shipping-app/internal/app/infrastructure/fiber/handlers/users"
-	"shipping-app/internal/middleware"
-	"shipping-app/internal/externalServices/auth"
+	"protrack-backend/internal/app/application/users"
+	"protrack-backend/internal/app/infrastructure/adapters"
+	userHandler "protrack-backend/internal/app/infrastructure/fiber/handlers/users"
+	"protrack-backend/internal/externalServices/auth"
+	"protrack-backend/internal/middleware"
 
 	"github.com/gofiber/fiber/v3"
 )
 
 func SetUserRouter(apiv1 fiber.Router, db *sql.DB, jwtService *auth.JWTService) {
-	repoUser := adapters.NewUserRepositoryPostgres(db)
+	userRepo := adapters.NewUserRepositoryPostgres(db)
 	driverRepo := adapters.NewDriverRepositoryAdapter(db)
 	txProvider := adapters.NewSQLTxProvider(db)
 
-	createUserUseCase := application.NewCreateUserUseCase(repoUser, driverRepo, txProvider)
-	getUserUseCase := application.NewGetUser(repoUser, driverRepo)
-	deleteUserUseCase := application.NewDeleteUserUseCase(repoUser, driverRepo, txProvider)
-	listUsersUseCase := application.NewListUsers(repoUser)
-	listUsersPaginatedUC := application.NewListUsersUseCase(repoUser)
-	updateUserUseCase := application.NewUpdateUserUseCase(repoUser, driverRepo, txProvider)
+	createUserUC := users.NewCreateUserUseCase(userRepo, driverRepo, txProvider)
+	getUserUC := users.NewGetUser(userRepo, driverRepo)
+	deleteUserUC := users.NewDeleteUserUseCase(userRepo, driverRepo, txProvider, db)
+	listUsersUC := users.NewListUsers(userRepo)
+	listUsersPaginatedUC := users.NewListUsersUseCase(userRepo)
+	updateUserUC := users.NewUpdateUserUseCase(userRepo, driverRepo, txProvider)
 
-	userHandler := handler.NewHandlerUser(
-		createUserUseCase,
-		getUserUseCase,
-		deleteUserUseCase,
-		listUsersUseCase,
+	handler := userHandler.NewHandlerUser(
+		createUserUC,
+		getUserUC,
+		deleteUserUC,
+		listUsersUC,
 		listUsersPaginatedUC,
-		updateUserUseCase,
+		updateUserUC,
 	)
 
-	apiv1.Post("/users", userHandler.CreateUser)
-	protected := apiv1.Group("", middleware.JWTAuth(jwtService))
-	protected.Get("/users/:id", userHandler.GetUser)
-	protected.Get("/users", userHandler.ListUsersPaginated)
-	protected.Put("/users/:id", userHandler.UpdateUser)
-	protected.Delete("/users/:id", userHandler.DeleteUser)
+	// ALL user endpoints require JWT authentication (RN-04, RN-05)
+	protected := apiv1.Group("/users", middleware.JWTAuth(jwtService))
+	adminOnly := middleware.RequireRoles("admin", "coord")
+
+	protected.Post("/", adminOnly, handler.CreateUser)
+	protected.Get("/", adminOnly, handler.ListUsersPaginated)
+	protected.Get("/all", adminOnly, handler.ListUsersSimple)
+	protected.Get("/:id", handler.GetUser)    // self-only check for driver/sender inside handler
+	protected.Put("/:id", handler.UpdateUser) // self-only & role-escalation check inside handler
+	protected.Delete("/:id", adminOnly, handler.DeleteUser)
 }

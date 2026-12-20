@@ -2,60 +2,56 @@ package routers
 
 import (
 	"database/sql"
-
-	application "shipping-app/internal/app/application/orders"
-	"shipping-app/internal/app/infrastructure/adapters"
-	handler "shipping-app/internal/app/infrastructure/fiber/handlers/orders"
+	"protrack-backend/internal/app/application/orders"
+	"protrack-backend/internal/app/infrastructure/adapters"
+	orderHandler "protrack-backend/internal/app/infrastructure/fiber/handlers/orders"
+	"protrack-backend/internal/middleware"
 
 	"github.com/gofiber/fiber/v3"
 )
 
 func SetOrderRouter(apiv1 fiber.Router, db *sql.DB) {
-	// Repositorios
 	orderRepo := adapters.NewOrderRepositoryPostgres(db)
 	driverRepo := adapters.NewDriverRepositoryAdapter(db)
 	vehicleRepo := adapters.NewVehicleRepositoryPostgres(db)
 	packageRepo := adapters.NewPackageRepositoryPostgres(db)
-	txProvider := adapters.NewSQLTxProvider(db)
-	addressPackage := adapters.NewAddressPackageRepositoryPostgres(db)
-	comercialInformation := adapters.NewComercialInformationRepositoryPostgres(db)
+	addressRepo := adapters.NewAddressPackageRepositoryPostgres(db)
+	comercialRepo := adapters.NewComercialInformationRepositoryPostgres(db)
 	receiverRepo := adapters.NewReceiverRepositoryPostgres(db)
+	txProvider := adapters.NewSQLTxProvider(db)
 
-	// Casos de uso
-	createOrderUC := application.NewCreateOrderUseCase(
-		orderRepo,
-		driverRepo,
-		vehicleRepo,
-		packageRepo,
-		txProvider,
-	)
-	listOrdersUC := application.NewListOrdersUseCase(orderRepo)
-	getOrderUC := application.NewGetOrderUseCase(orderRepo, packageRepo, addressPackage, comercialInformation, receiverRepo, driverRepo, vehicleRepo)
-	assignOrderUC := application.NewAssignOrderUseCase(orderRepo, driverRepo, vehicleRepo, txProvider)
-	updateStatusUC := application.NewUpdateOrderStatusUseCase(orderRepo)
-	deleteOrderUC := application.NewDeleteOrderUseCase(orderRepo, packageRepo, txProvider)
-	listByDriverUC := application.NewListOrdersByDriverUseCase(orderRepo)
-	listUnassignedUC := application.NewListOrdersUnassignedUseCase(orderRepo)
+	createOrderUC := orders.NewCreateOrderUseCase(orderRepo, driverRepo, vehicleRepo, packageRepo, txProvider)
+	listOrdersUC := orders.NewListOrdersUseCase(orderRepo)
+	getOrderUC := orders.NewGetOrderUseCase(orderRepo, packageRepo, addressRepo, comercialRepo, receiverRepo, driverRepo, vehicleRepo)
+	assignOrderUC := orders.NewAssignOrderUseCase(orderRepo, driverRepo, vehicleRepo, txProvider)
+	updateOrderStatusUC := orders.NewUpdateOrderStatusUseCase(orderRepo, db)
+	deleteOrderUC := orders.NewDeleteOrderUseCase(orderRepo, packageRepo, txProvider)
+	listOrdersByDriverUC := orders.NewListOrdersByDriverUseCase(orderRepo)
+	listOrdersUnassignedUC := orders.NewListOrdersUnassignedUseCase(orderRepo)
 
-	// Handler
-	orderHandler := handler.NewOrderHandler(
+	handler := orderHandler.NewOrderHandler(
 		createOrderUC,
 		listOrdersUC,
 		getOrderUC,
 		assignOrderUC,
-		updateStatusUC,
+		updateOrderStatusUC,
 		deleteOrderUC,
-		listByDriverUC,
-		listUnassignedUC,
+		listOrdersByDriverUC,
+		listOrdersUnassignedUC,
+		db,
 	)
 
-	// Rutas
-	apiv1.Post("/orders", orderHandler.CreateOrder)
-	apiv1.Get("/orders", orderHandler.ListOrders)
-	apiv1.Get("/orders/unassigned", orderHandler.ListOrdersUnassigned)
-	apiv1.Get("/orders/:id", orderHandler.GetOrder)
-	apiv1.Put("/orders/:id/assign", orderHandler.AssignOrder)
-	apiv1.Put("/orders/:id/status", orderHandler.UpdateStatus)
-	apiv1.Delete("/orders/:id", orderHandler.DeleteOrder)
-	apiv1.Get("/orders/driver/:driverId", orderHandler.ListOrdersByDriver)
+	adminOnly := middleware.RequireRoles("admin", "coord")
+	opsRoles := middleware.RequireRoles("admin", "coord", "driver")
+
+	ordersGroup := apiv1.Group("/orders")
+	ordersGroup.Post("/", adminOnly, handler.CreateOrder)
+	ordersGroup.Get("/", adminOnly, handler.ListOrders)
+	ordersGroup.Get("/unassigned", adminOnly, handler.ListOrdersUnassigned)
+	ordersGroup.Get("/driver/:driverId", opsRoles, handler.ListOrdersByDriver)
+	ordersGroup.Get("/:id", opsRoles, handler.GetOrder)
+	ordersGroup.Put("/:id", adminOnly, handler.UpdateOrder)
+	ordersGroup.Put("/:id/assign", adminOnly, handler.AssignOrder)
+	ordersGroup.Put("/:id/status", opsRoles, handler.UpdateStatus)
+	ordersGroup.Delete("/:id", adminOnly, handler.DeleteOrder)
 }

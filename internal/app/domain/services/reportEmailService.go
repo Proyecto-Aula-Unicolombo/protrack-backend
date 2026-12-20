@@ -3,21 +3,27 @@ package services
 import (
 	"fmt"
 	"log"
-	"shipping-app/internal/app/domain/events"
-	"shipping-app/internal/app/domain/ports/output"
+	"protrack-backend/internal/app/domain/events"
+	"protrack-backend/internal/app/domain/ports/output"
 )
 
 type ReportEmailService struct {
-	notifier output.EmailNotifier
+	notifier         output.EmailNotifier
+	coordinatorEmail string
 }
 
-func NewReportEmailService(notifier output.EmailNotifier) *ReportEmailService {
-	return &ReportEmailService{notifier: notifier}
+func NewReportEmailService(notifier output.EmailNotifier, coordinatorEmail string) *ReportEmailService {
+	return &ReportEmailService{
+		notifier:         notifier,
+		coordinatorEmail: coordinatorEmail,
+	}
 }
 
 func (s *ReportEmailService) HandleReportEvent(evt *events.ReportGeneratedEvent) error {
-	log.Printf("[EMAIL_SERVICE] Procesando [%s] pkg#%d → %s",
-		evt.EventType, evt.PackageID, evt.SenderEmail)
+	if evt.CoordinatorEmail == "" {
+		evt.CoordinatorEmail = s.coordinatorEmail
+	}
+	log.Printf("[EMAIL_SERVICE] Procesando [%s] pkg#%d -> %s", evt.EventType, evt.PackageID, evt.SenderEmail)
 
 	switch evt.EventType {
 	case events.EventIncidentReport:
@@ -32,10 +38,16 @@ func (s *ReportEmailService) HandleReportEvent(evt *events.ReportGeneratedEvent)
 func (s *ReportEmailService) HandleErrorAlert(evt *events.ErrorAlertEvent) error {
 	log.Printf("[EMAIL_SERVICE] Alerta de error pkg#%d: %s", evt.PackageID, evt.Reason)
 
+	coordEmail := evt.CoordinatorEmail
+	if coordEmail == "" {
+		coordEmail = s.coordinatorEmail
+	}
+
 	reportEvt := &events.ReportGeneratedEvent{
-		EventType:  events.EventErrorAlert,
-		PackageID:  evt.PackageID,
-		OccurredAt: evt.OccurredAt,
+		EventType:        events.EventErrorAlert,
+		PackageID:        evt.PackageID,
+		OccurredAt:       evt.OccurredAt,
+		CoordinatorEmail: coordEmail,
 	}
 	return s.notifier.SendErrorAlert(reportEvt, evt.Reason)
 }

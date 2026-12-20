@@ -1,172 +1,112 @@
--- Seed data for shipping application database
+-- ═══════════════════════════════════════════════════════════════════════════
+-- PROTRACK — DATOS SEMILLA CONSISTENTES (Cartagena de Indias, Colombia)
+-- Contraseña de todos los usuarios semilla: Password123!
+-- Hash bcrypt (cost 10) generado para Password123!
+-- API Keys semilla en texto plano (almacenadas en BD como SHA-256 hex):
+--   ABC Logística:          sk_protrack_demo_abc_001
+--   Comercial del Caribe:   sk_protrack_demo_caribe_002
+--   Distribuidora Cartagena:sk_protrack_demo_ctg_003
+-- ═══════════════════════════════════════════════════════════════════════════
 
--- Insert Users
-INSERT INTO users (name, lastname, email, password, role) VALUES
-('Ana María', 'González', 'ana.gonzalez@logistica.com', '$2a$12$ww0.0uNfgxkjHQxAT8jNKepZJVZyCsa772VB4LmHg8KU.kctUDudi', 'admin'), -- password: Admin123!
-('Roberto', 'Mendoza', 'roberto.mendoza@logistica.com', '$2a$12$ww0.0uNfgxkjHQxAT8jNKepZJVZyCsa772VB4LmHg8KU.kctUDudi', 'admin'), -- password: Admin123!
-('Carlos', 'Ramírez', 'carlos.ramirez@logistica.com', '$2a$12$4gnMHjRl5OWP2f53oDWqe.oBHEDTN1ClZuLIW5WjGKCmvaAh2Uywy', 'driver'), -- password: Driver123!
-('Sofía', 'García', 'sofia.garcia@logistica.com', '$2a$12$4gnMHjRl5OWP2f53oDWqe.oBHEDTN1ClZuLIW5WjGKCmvaAh2Uywy', 'driver'), -- password: Driver123!
-('Diego', 'Martínez', 'diego.martinez@logistica.com', '$2a$12$4gnMHjRl5OWP2f53oDWqe.oBHEDTN1ClZuLIW5WjGKCmvaAh2Uywy', 'driver'), -- password: Driver123!
-('Luisa', 'Hernández', 'luisa.hernandez@logistica.com', '$2a$12$4gnMHjRl5OWP2f53oDWqe.oBHEDTN1ClZuLIW5WjGKCmvaAh2Uywy', 'driver'), -- password: Driver123!
-('Miguel', 'Torres', 'miguel.torres@logistica.com', '$2a$12$4gnMHjRl5OWP2f53oDWqe.oBHEDTN1ClZuLIW5WjGKCmvaAh2Uywy', 'driver'), -- password: Driver123!
-('María Elena', 'Rodríguez', 'maria.rodriguez@logistica.com', '$2a$12$TjR0P.AIWyiyqDCjgPbO0up9O8kRqKLl9t1bZbAkzn28HWDlNtqQS', 'coord'), -- password: Coord123!
-('Alejandro', 'Vargas', 'alejandro.vargas@logistica.com', '$2a$12$TjR0P.AIWyiyqDCjgPbO0up9O8kRqKLl9t1bZbAkzn28HWDlNtqQS', 'coord'), -- password: Coord123!
-('Carmen', 'Jiménez', 'carmen.jimenez@logistica.com', '$2a$12$TjR0P.AIWyiyqDCjgPbO0up9O8kRqKLl9t1bZbAkzn28HWDlNtqQS', 'coord'); -- password: Coord123!
+INSERT INTO tenants (id, name, slug, plan)
+VALUES (1, 'ProTrack Colombia', 'protrack-colombia', 'enterprise')
+ON CONFLICT (id) DO NOTHING;
 
--- Insert Drivers (references users 3-7)
-INSERT INTO drivers (phonenumber, license, is_active, iduser) VALUES
-('+57 300 123 4567', 'COL-2023-001234', false, 3),
-('+57 301 234 5678', 'COL-2023-005678', false, 4),
-('+57 302 345 6789', 'COL-2023-009012', false, 5),
-('+57 303 456 7890', 'COL-2023-003456', false, 6),
-('+57 304 567 8901', 'COL-2023-007890', false, 7);
+-- Usuarios (password: Password123!)
+INSERT INTO users (id, tenant_id, name, lastname, email, password, role, is_active) VALUES
+(1, 1, 'Deiver', 'Vásquez', 'admin@protrack.co', '$2b$10$BmE3A0U3TIkqTtYqooqFAeRDS4UNvzg18HlzXO0NcRnF00dzuKFZm', 'admin', true),
+(2, 1, 'Juan José', 'Barraza', 'coord@protrack.co', '$2b$10$BmE3A0U3TIkqTtYqooqFAeRDS4UNvzg18HlzXO0NcRnF00dzuKFZm', 'coord', true),
+(3, 1, 'Carlos', 'Martínez', 'carlos.martinez@protrack.co', '$2b$10$BmE3A0U3TIkqTtYqooqFAeRDS4UNvzg18HlzXO0NcRnF00dzuKFZm', 'driver', true),
+(4, 1, 'Andrés', 'Gómez', 'andres.gomez@protrack.co', '$2b$10$BmE3A0U3TIkqTtYqooqFAeRDS4UNvzg18HlzXO0NcRnF00dzuKFZm', 'driver', true),
+(5, 1, 'Laura', 'Paternina', 'laura.paternina@protrack.co', '$2b$10$BmE3A0U3TIkqTtYqooqFAeRDS4UNvzg18HlzXO0NcRnF00dzuKFZm', 'driver', true),
+(6, 1, 'Portal', 'ABC Logística', 'b2b@abclogistica.co', '$2b$10$BmE3A0U3TIkqTtYqooqFAeRDS4UNvzg18HlzXO0NcRnF00dzuKFZm', 'sender', true)
+ON CONFLICT (id) DO NOTHING;
 
--- Insert Vehicles
-INSERT INTO vehicles (plate, brand, model, color, vehicletype) VALUES
-('ABC123', 'Toyota', 'Hiace', 'Blanco', 'Furgoneta'),
-('DEF456', 'Hyundai', 'H350', 'Gris', 'Furgón'),
-('GHI789', 'Ford', 'Transit', 'Azul', 'Camión'),
-('JKL012', 'Chevrolet', 'N300', 'Rojo', 'Furgoneta'),
-('MNO345', 'Nissan', 'Urvan', 'Blanco', 'Furgoneta'),
-('PQR678', 'Mercedes-Benz', 'Sprinter', 'Negro', 'Furgón'),
-('STU901', 'Renault', 'Master', 'Blanco', 'Camión'),
-('VWX234', 'Iveco', 'Daily', 'Amarillo', 'Camión'),
-('YZA567', 'Fiat', 'Ducato', 'Gris', 'Furgoneta');
+INSERT INTO drivers (id, tenant_id, phonenumber, license, iduser, is_active) VALUES
+(1, 1, '+57 300 456 7890', 'LIC-CTG-001', 3, true),
+(2, 1, '+57 301 567 8901', 'LIC-CTG-002', 4, true),
+(3, 1, '+57 302 678 9012', 'LIC-CTG-003', 5, true)
+ON CONFLICT (id) DO NOTHING;
 
--- Insert Senders (companies/businesses)
-INSERT INTO senders (name, document, address, phonenumber, email, api_key, is_active) VALUES
-('ABC Logística S.A.S', '900123456-1', 'Calle 50 #45-30, Medellín', '+57 4 444 1111', 'contacto@abclogistica.com', 'api_key_abc_2024_secure_token_001', true),
-('Comercial Del Caribe', '900234567-2', 'Carrera 10 #20-15, Barranquilla', '+57 5 555 2222', 'ventas@comercialcaribe.com', 'api_key_cdc_2024_secure_token_002', true),
-('Distribuidora Cartagena', '900345678-3', 'Avenida Pedro de Heredia #30-40, Cartagena', '+57 5 666 3333', 'info@distcartagena.com', 'api_key_dc_2024_secure_token_003', true),
-('Mercado Central LTDA', '900456789-4', 'Calle 72 #10-34, Bogotá', '+57 1 777 4444', 'pedidos@mercadocentral.com', 'api_key_mc_2024_secure_token_004', true),
-('Importadora Andina', '900567890-5', 'Carrera 43A #1-50, Medellín', '+57 4 888 5555', 'ordenes@impandina.com', NULL, true),
-('Textiles del Norte', '900678901-6', 'Calle 30 #25-10, Cúcuta', '+57 7 999 6666', 'envios@textilesn.com', NULL, true),
-('Electrónica Express', '900789012-7', 'Avenida El Dorado #68-90, Bogotá', '+57 1 111 7777', 'logistica@electroexpress.com', 'api_key_ee_2024_secure_token_007', true);
+INSERT INTO vehicles (id, tenant_id, plate, brand, model, color, vehicletype, capacity_kg, is_active) VALUES
+(1, 1, 'KTR-101', 'Chevrolet', 'NHR Reward', 'Blanco', 'Furgón', 2500.00, true),
+(2, 1, 'KTR-202', 'Renault', 'Kangoo Express', 'Gris', 'Furgoneta', 800.00, true),
+(3, 1, 'MTO-303', 'Yamaha', 'NMAX 155', 'Azul', 'Moto', 45.00, true)
+ON CONFLICT (id) DO NOTHING;
 
--- Insert Receivers (end customers)
-INSERT INTO receivers (name, lastname, phonenumber, email) VALUES
-('Juan Carlos', 'Pérez López', '+57 310 111 2233', 'juan.perez@email.com'),
-('Laura Marcela', 'Gómez Ruiz', '+57 311 222 3344', 'laura.gomez@email.com'),
-('Andrés Felipe', 'Moreno Castro', '+57 312 333 4455', 'andres.moreno@email.com'),
-('Carolina', 'Sánchez Díaz', '+57 313 444 5566', 'carolina.sanchez@email.com'),
-('Roberto', 'Silva Vargas', '+57 314 555 6677', 'roberto.silva@email.com'),
-('Patricia', 'Ramírez Torres', '+57 315 666 7788', 'patricia.ramirez@email.com'),
-('Fernando', 'López Martínez', '+57 316 777 8899', 'fernando.lopez@email.com'),
-('Diana', 'Rodríguez Ospina', '+57 317 888 9900', 'diana.rodriguez@email.com'),
-('Camilo', 'Hernández Ríos', '+57 318 999 0011', 'camilo.hernandez@email.com'),
-('Valentina', 'Castro Mejía', '+57 319 000 1122', 'valentina.castro@email.com');
+-- Senders con SHA-256 reales de las API Keys demo
+INSERT INTO senders (id, tenant_id, name, document, address, phonenumber, email, api_key, api_key_prefix, is_active, user_id, plan_tier) VALUES
+(1, 1, 'ABC Logística S.A.S.', '900123456-1', 'Zona Industrial Mamonal Km 4, Cartagena', '+57 605 668 1000', 'despachos@abclogistica.co',
+ encode(sha256('sk_protrack_demo_abc_001'::bytea), 'hex'), 'sk_protrack_demo', true, 6, 'enterprise'),
+(2, 1, 'Comercial del Caribe Ltda.', '900234567-2', 'Av. Pedro de Heredia #31-45, Cartagena', '+57 605 669 2000', 'logistica@comercialcaribe.co',
+ encode(sha256('sk_protrack_demo_caribe_002'::bytea), 'hex'), 'sk_protrack_demo', true, NULL, 'growth'),
+(3, 1, 'Distribuidora Cartagena Express', '900345678-3', 'Calle 30 #18-90 Pie de la Popa, Cartagena', '+57 605 670 3000', 'envios@distcartagena.co',
+ encode(sha256('sk_protrack_demo_ctg_003'::bytea), 'hex'), 'sk_protrack_demo', true, NULL, 'standard')
+ON CONFLICT (id) DO NOTHING;
 
--- Insert Commercial Informations
-INSERT INTO comercialinformations (cost_sending, is_paid) VALUES
-(25000.00, true),
-(35000.00, true),
-(45000.00, false),
-(30000.00, true),
-(50000.00, true),
-(28000.00, false),
-(40000.00, true),
-(32000.00, true),
-(38000.00, true),
-(42000.00, false),
-(27000.00, true),
-(33000.00, true),
-(48000.00, true),
-(29000.00, false),
-(36000.00, true);
+INSERT INTO receivers (id, tenant_id, name, lastname, phonenumber, email) VALUES
+(1, 1, 'María', 'Rodríguez', '+57 310 111 2233', 'maria.rodriguez@ejemplo.co'),
+(2, 1, 'Sebastián', 'Julio', '+57 311 222 3344', 'sebastian.julio@ejemplo.co'),
+(3, 1, 'Camila', 'Torres', '+57 312 333 4455', 'camila.torres@ejemplo.co'),
+(4, 1, 'Esteban', 'Mendoza', '+57 313 444 5566', 'esteban.mendoza@ejemplo.co')
+ON CONFLICT (id) DO NOTHING;
 
+INSERT INTO comercialinformations (id, cost_sending, is_paid, currency) VALUES
+(1, 35000.00, true, 'COP'),
+(2, 48000.00, false, 'COP'),
+(3, 25000.00, true, 'COP'),
+(4, 52000.00, false, 'COP')
+ON CONFLICT (id) DO NOTHING;
 
--- Insert Address Packages
-INSERT INTO addresspackages (origin, destination, delivery_instructions) VALUES
-('Calle 50 #45-30, Medellín', 'Carrera 70 #52-10, Medellín', 'Tocar el timbre dos veces'),
-('Carrera 10 #20-15, Barranquilla', 'Calle 84 #51-32, Barranquilla', 'Entregar en portería'),
-('Avenida Pedro de Heredia #30-40, Cartagena', 'Calle 30 #8-45, Cartagena', 'Llamar antes de llegar'),
-('Calle 72 #10-34, Bogotá', 'Carrera 15 #88-20, Bogotá', 'Oficina 301, tercer piso'),
-('Carrera 43A #1-50, Medellín', 'Calle 10 #32-15, Medellín', 'Casa blanca con reja verde'),
-('Calle 30 #25-10, Cúcuta', 'Avenida 0 #11-50, Cúcuta', 'Dejar con el vigilante'),
-('Avenida El Dorado #68-90, Bogotá', 'Calle 127 #15-20, Bogotá', 'Tocar apartamento 402'),
-('Calle 50 #45-30, Medellín', 'Carrera 80 #30-25, Medellín', 'Entregar solo al destinatario'),
-('Carrera 10 #20-15, Barranquilla', 'Calle 72 #46-83, Barranquilla', 'Horario de 8am a 6pm'),
-('Avenida Pedro de Heredia #30-40, Cartagena', 'Calle 25 #5-60, Cartagena', 'Casa esquinera amarilla'),
-('Calle 72 #10-34, Bogotá', 'Carrera 7 #32-16, Bogotá', 'Local comercial'),
-('Carrera 43A #1-50, Medellín', 'Calle 33 #70-20, Medellín', 'Edificio Torre del Parque'),
-('Calle 30 #25-10, Cúcuta', 'Avenida 6 #14-35, Cúcuta', 'Conjunto residencial Los Pinos'),
-('Avenida El Dorado #68-90, Bogotá', 'Calle 100 #18-30, Bogotá', 'Centro Comercial, local 205'),
-('Calle 50 #45-30, Medellín', 'Carrera 65 #48-15, Medellín', 'Llamar al llegar');
+INSERT INTO addresspackages (id, origin, destination, delivery_instructions, origin_lat, origin_lng, destination_lat, destination_lng) VALUES
+(1, 'Zona Industrial Mamonal Km 4, Cartagena', 'Bocagrande Cra 2 #8-45 Apto 902, Cartagena', 'Dejar en portería si no responde', 10.3525, -75.5021, 10.4027, -75.5542),
+(2, 'Av. Pedro de Heredia #31-45, Cartagena', 'Manga Calle Real #24-18, Cartagena', 'Llamar 10 minutos antes de llegar', 10.4150, -75.5240, 10.4106, -75.5370),
+(3, 'Calle 30 #18-90 Pie de la Popa, Cartagena', 'Castillogrande Cra 12 #5-30, Cartagena', 'Mercancía frágil, entregar al titular', 10.4220, -75.5320, 10.3941, -75.5553),
+(4, 'Zona Industrial Mamonal Km 4, Cartagena', 'Centro Histórico Calle Don Sancho #36-20, Cartagena', 'Horario comercial 8am - 6pm', 10.3525, -75.5021, 10.4258, -75.5498)
+ON CONFLICT (id) DO NOTHING;
 
--- Insert Orders
-INSERT INTO orders (create_at, assigned_at, observation, status, typeservice, iddriver, idvehicle) VALUES
-('2025-11-16 08:00:00', '2025-11-16 08:30:00', 'Entrega urgente', 'en camino', 'express delivery', 1, 1),
-('2025-11-16 09:00:00', '2025-11-16 09:15:00', 'Frágil, manejar con cuidado', 'en camino', 'standard delivery', 2, 2),
-('2025-11-15 10:00:00', '2025-11-15 10:20:00', 'Entrega exitosa', 'entregado', 'standard delivery', 3, 3),
-('2025-11-16 07:30:00', '2025-11-16 08:00:00', 'Cliente solicitó entrega en la mañana', 'en camino', 'express delivery', 4, 4),
-('2025-11-14 11:00:00', '2025-11-14 11:15:00', 'Sin novedades', 'entregado', 'standard delivery', 5, 5),
-('2025-11-16 12:00:00', NULL, 'Pendiente de asignación', 'Pendiente', 'standard delivery', 1, 1),
-('2025-11-15 14:00:00', '2025-11-15 14:30:00', 'Entregado correctamente', 'entregado', 'standard delivery', 2, 2),
-('2025-11-16 10:00:00', '2025-11-16 10:45:00', 'Ruta con múltiples paradas', 'en camino', 'standard delivery', 3, 3),
-('2025-11-13 09:00:00', '2025-11-13 09:30:00', 'Cliente no disponible, cancelado', 'cancelado', 'express delivery', 4, 4),
-('2025-11-14 13:00:00', '2025-11-14 13:20:00', 'Entregado en tiempo récord', 'entregado', 'express delivery', 5, 5);
+INSERT INTO orders (id, tenant_id, create_at, assigned_at, started_at, estimated_delivery_at, observation, status, typeservice, iddriver, idvehicle, estimated_distance_km, estimated_duration_min) VALUES
+(1, 1, NOW() - INTERVAL '3 hours', NOW() - INTERVAL '2 hours', NOW() - INTERVAL '1 hour', NOW() + INTERVAL '45 minutes', 'Ruta zona norte Cartagena', 'en camino', 'Express', 1, 1, 11.40, 32),
+(2, 1, NOW() - INTERVAL '1 hour', NOW() - INTERVAL '30 minutes', NULL, NOW() + INTERVAL '4 hours', 'Despacho Manga y Centro', 'asignada', 'Estándar', 2, 2, 7.80, 24),
+(3, 1, NOW() - INTERVAL '1 day', NOW() - INTERVAL '23 hours', NOW() - INTERVAL '22 hours', NOW() - INTERVAL '20 hours', 'Entrega prioritaria completada', 'entregado', 'Premium', 3, 3, 6.20, 18)
+ON CONFLICT (id) DO NOTHING;
 
--- Insert Packages
-INSERT INTO packages (numpackage, status, descriptioncontent, weight, dimension, declared_value, type_package, is_fragile, idaddresspackage, idcomercialinformation, idsender, idreceivers, idorder) VALUES
-('PKG-2025-001', 'en camino', 'Documentos legales', 0.50, '30x20x5 cm', 100000.00, 'Documentos', false, 1, 1, 1, 1, 1),
-('PKG-2025-002', 'en camino', 'Electrodomésticos', 15.00, '60x50x40 cm', 850000.00, 'Electrodomésticos', true, 2, 2, 2, 2, 2),
-('PKG-2025-003', 'entregado', 'Ropa y textiles', 3.50, '40x30x20 cm', 250000.00, 'Textiles', false, 3, 3, 3, 3, 3),
-('PKG-2025-004', 'asignaddo', 'Libros educativos', 8.00, '35x25x30 cm', 180000.00, 'Libros', false, 4, 4, 4, 4, 4),
-('PKG-2025-005', 'en camino', 'Equipos electrónicos', 5.50, '45x35x25 cm', 1200000.00, 'Electrónicos', true, 5, 5, 5, 5, 5),
-('PKG-2025-006', 'entregado', 'Productos de belleza', 2.00, '25x20x15 cm', 150000.00, 'Cosméticos', false, 6, 6, 6, 6, 6),
-('PKG-2025-007', 'asignaddo', 'Repuestos automotrices', 12.00, '50x40x30 cm', 450000.00, 'Repuestos', false, 7, 7, 7, 7, 7),
-('PKG-2025-008', 'en camino', 'Artículos deportivos', 6.50, '55x35x25 cm', 320000.00, 'Deportes', false, 8, 12, 1, 2, 8),
-('PKG-2025-009', 'cancelado', 'Muebles desmontados', 25.00, '120x80x15 cm', 680000.00, 'Muebles', false, 9, 9, 2, 3, 9),
-('PKG-2025-010', 'entregado', 'Instrumentos musicales', 4.50, '90x30x20 cm', 950000.00, 'Instrumentos', true, 10, 10, 4, 10, 10),
-('PKG-2025-011', 'asignaddo', 'Alimentos no perecederos', 10.00, '40x35x30 cm', 120000.00, 'Alimentos', false, 11, 11, 3, 6, 6),
-('PKG-2025-012', 'en camino', 'Piezas de computadora', 3.00, '35x30x20 cm', 780000.00, 'Electrónicos', true, 12, 12, 4, 7, 8),
-('PKG-2025-013', 'entregado', 'Juguetes infantiles', 4.00, '45x40x35 cm', 220000.00, 'Juguetes', false, 13, 13, 1, 3, 7),
-('PKG-2025-014', 'asignaddo', 'Herramientas de trabajo', 18.00, '60x45x35 cm', 540000.00, 'Herramientas', false, 14, 14, 2, 4, 6),
-('PKG-2025-015', 'en camino', 'Accesorios de oficina', 5.00, '40x35x25 cm', 190000.00, 'Oficina', false, 15, 15, 5, 5, 1);
+UPDATE orders SET completed_at = NOW() - INTERVAL '20 hours' WHERE id = 3;
 
--- Insert Information Deliveries (only for delivered and cancelled packages)
-INSERT INTO informationdeliveries (observations, signature_received, photo_delivery, reason_cancellation, idpackage) VALUES
-('Entrega exitosa, cliente satisfecho', 'data:signature/base64...', 'https://storage.example.com/delivery/pkg003.jpg', NULL, 3),
-('Paquete entregado en perfecto estado', 'data:signature/base64...', 'https://storage.example.com/delivery/pkg006.jpg', NULL, 6),
-('Cliente canceló por cambio de dirección', NULL, NULL, 'Cliente solicitó cambio de dirección y canceló orden', 9),
-('Entrega sin novedades', 'data:signature/base64...', 'https://storage.example.com/delivery/pkg010.jpg', NULL, 10),
-('Recibido por portero del edificio', 'data:signature/base64...', 'https://storage.example.com/delivery/pkg013.jpg', NULL, 13);
+INSERT INTO packages (id, tenant_id, numpackage, status, descriptioncontent, weight, dimension, declared_value, type_package, is_fragile, priority, estimated_delivery_at, delivered_at, idaddresspackage, idcomercialinformation, idsender, idreceivers, idorder) VALUES
+(1, 1, 'PTK-2026-0001', 'en camino', 'Equipos electrónicos de oficina', 4.50, '40x30x20 cm', 1800000.00, 'Electrónicos', true, 'alta', NOW() + INTERVAL '45 minutes', NULL, 1, 1, 1, 1, 1),
+(2, 1, 'PTK-2026-0002', 'asignado', 'Textiles y dotación comercial', 8.20, '50x40x30 cm', 650000.00, 'Textiles', false, 'normal', NOW() + INTERVAL '4 hours', NULL, 2, 2, 2, 2, 2),
+(3, 1, 'PTK-2026-0003', 'entregado', 'Documentos notariales urgentes', 0.80, '35x25x5 cm', 120000.00, 'Documentos', false, 'urgente', NOW() - INTERVAL '20 hours', NOW() - INTERVAL '20 hours 15 minutes', 3, 3, 3, 3, 3),
+(4, 1, 'PTK-2026-0004', 'pendiente', 'Cristalería artesanal', 6.00, '45x35x25 cm', 950000.00, 'Electrodomésticos', true, 'alta', NOW() + INTERVAL '2 days', NULL, 4, 4, 1, 4, NULL)
+ON CONFLICT (id) DO NOTHING;
 
--- Insert Tracks (GPS tracking for active orders)
-INSERT INTO tracks (timestamp, location, idorder) VALUES
--- Order 1 (Driver 1)
-('2025-11-16 08:35:00', ST_SetSRID(ST_MakePoint(-75.4794, 10.3910), 4326), 1),
-('2025-11-16 09:00:00', ST_SetSRID(ST_MakePoint(-75.4820, 10.3950), 4326), 1),
-('2025-11-16 09:30:00', ST_SetSRID(ST_MakePoint(-75.4850, 10.4000), 4326), 1),
-('2025-11-16 10:00:00', ST_SetSRID(ST_MakePoint(-75.4900, 10.4100), 4326), 1),
--- Order 2 (Driver 2)
-('2025-11-16 09:20:00', ST_SetSRID(ST_MakePoint(-74.7964, 10.9639), 4326), 2),
-('2025-11-16 10:00:00', ST_SetSRID(ST_MakePoint(-74.8020, 10.9700), 4326), 2),
-('2025-11-16 10:45:00', ST_SetSRID(ST_MakePoint(-74.8080, 10.9760), 4326), 2),
--- Order 4 (Driver 4)
-('2025-11-16 08:05:00', ST_SetSRID(ST_MakePoint(-75.1794, 6.2518), 4326), 4),
-('2025-11-16 08:40:00', ST_SetSRID(ST_MakePoint(-75.1850, 6.2580), 4326), 4),
-('2025-11-16 09:20:00', ST_SetSRID(ST_MakePoint(-75.1910, 6.2640), 4326), 4),
--- Order 8 (Driver 3)
-('2025-11-16 10:50:00', ST_SetSRID(ST_MakePoint(-75.5640, 6.2400), 4326), 8),
-('2025-11-16 11:30:00', ST_SetSRID(ST_MakePoint(-75.5580, 6.2450), 4326), 8),
-('2025-11-16 12:00:00', ST_SetSRID(ST_MakePoint(-75.5520, 6.2500), 4326), 8);
+INSERT INTO informationdeliveries (id, observations, signature_received, photo_delivery, evidence_hash, delivered_lat, delivered_lng, delivered_at, idpackage) VALUES
+(1, 'Entregado personalmente en recepción con cédula verificada', NULL, '/uploads/demo-pod.svg', 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 10.3941, -75.5553, NOW() - INTERVAL '20 hours 15 minutes', 3)
+ON CONFLICT (id) DO NOTHING;
 
--- Insert Delivery Stops (incidents and stops during delivery)
-INSERT INTO deliverystops (stoplocation, typestop, timestamp, description, evidence, idorder) VALUES
--- Order 1
-(ST_SetSRID(ST_MakePoint(-75.5700, 6.2500), 4326), 'Parada', '2025-11-16 09:15:00', 'Parada técnica - Verificación de paquete', NULL, 1),
--- Order 2
-(ST_SetSRID(ST_MakePoint(-74.8000, 10.9680), 4326), 'Incidente', '2025-11-16 10:30:00', 'Tráfico pesado en la zona', 'https://storage.example.com/incidents/traffic001.jpg', 2),
--- Order 3 (delivered)
-(ST_SetSRID(ST_MakePoint(-75.5400, 6.1800), 4326), 'Entrega', '2025-11-15 14:25:00', 'Entrega exitosa al cliente', 'https://storage.example.com/delivery/order003.jpg', 3),
--- Order 4
-(ST_SetSRID(ST_MakePoint(-75.1880, 6.2600), 4326), 'Parada', '2025-11-16 09:00:00', 'Parada para combustible', NULL, 4),
--- Order 5 (delivered)
-(ST_SetSRID(ST_MakePoint(-75.5200, 6.2200), 4326), 'Entrega', '2025-11-14 13:10:00', 'Paquete entregado correctamente', 'https://storage.example.com/delivery/order005.jpg', 5),
--- Order 8
-(ST_SetSRID(ST_MakePoint(-75.5600, 6.2430), 4326), 'Incidente', '2025-11-16 11:15:00', 'Vía cerrada, tomando ruta alterna', 'https://storage.example.com/incidents/road002.jpg', 8),
--- Order 9 (cancelled)
-(ST_SetSRID(ST_MakePoint(-75.5350, 6.2350), 4326), 'Incidente', '2025-11-13 10:00:00', 'Cliente no disponible después de múltiples intentos', NULL, 9),
--- Order 10 (delivered)
-(ST_SetSRID(ST_MakePoint(-75.5100, 6.2100), 4326), 'Entrega', '2025-11-14 15:50:00', 'Entrega rápida y eficiente', 'https://storage.example.com/delivery/order010.jpg', 10);
+INSERT INTO tracks (timestamp, recorded_at, location, accuracy_m, speed_kmh, idorder) VALUES
+(NOW() - INTERVAL '45 minutes', NOW() - INTERVAL '45 minutes', ST_SetSRID(ST_MakePoint(-75.5021, 10.3525), 4326)::geography, 12.0, 28.5, 1),
+(NOW() - INTERVAL '25 minutes', NOW() - INTERVAL '25 minutes', ST_SetSRID(ST_MakePoint(-75.5240, 10.3820), 4326)::geography, 10.5, 34.0, 1),
+(NOW() - INTERVAL '5 minutes',  NOW() - INTERVAL '5 minutes',  ST_SetSRID(ST_MakePoint(-75.5410, 10.3980), 4326)::geography, 8.2,  24.0, 1);
+
+INSERT INTO deliverystops (id, stoplocation, typestop, timestamp, description, priority, idorder, idpackage) VALUES
+(1, ST_SetSRID(ST_MakePoint(-75.5240, 10.3820), 4326)::geography, 'Incidente', NOW() - INTERVAL '20 minutes', 'Congestión vehicular en Av. Santander por obra vial', 10, 1, 1)
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO incidents (id, tenant_id, idorder, idpackage, iddriver, idstop, category, severity, status, description, latitude, longitude) VALUES
+(1, 1, 1, 1, 1, 1, 'traffic', 'medium', 'abierto', 'Congestión vehicular en Av. Santander por obra vial', 10.3820, -75.5240)
+ON CONFLICT (id) DO NOTHING;
+
+-- Sincronizar secuencias
+SELECT setval('users_id_seq', (SELECT COALESCE(MAX(id), 1) FROM users));
+SELECT setval('drivers_id_seq', (SELECT COALESCE(MAX(id), 1) FROM drivers));
+SELECT setval('vehicles_id_seq', (SELECT COALESCE(MAX(id), 1) FROM vehicles));
+SELECT setval('senders_id_seq', (SELECT COALESCE(MAX(id), 1) FROM senders));
+SELECT setval('receivers_id_seq', (SELECT COALESCE(MAX(id), 1) FROM receivers));
+SELECT setval('comercialinformations_id_seq', (SELECT COALESCE(MAX(id), 1) FROM comercialinformations));
+SELECT setval('addresspackages_id_seq', (SELECT COALESCE(MAX(id), 1) FROM addresspackages));
+SELECT setval('orders_id_seq', (SELECT COALESCE(MAX(id), 1) FROM orders));
+SELECT setval('packages_id_seq', (SELECT COALESCE(MAX(id), 1) FROM packages));
+SELECT setval('informationdeliveries_id_seq', (SELECT COALESCE(MAX(id), 1) FROM informationdeliveries));
+SELECT setval('deliverystops_id_seq', (SELECT COALESCE(MAX(id), 1) FROM deliverystops));
+SELECT setval('incidents_id_seq', (SELECT COALESCE(MAX(id), 1) FROM incidents));
