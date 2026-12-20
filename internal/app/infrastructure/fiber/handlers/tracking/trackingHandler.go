@@ -328,7 +328,7 @@ func (h *TrackingHandler) buildRichPublicTracking(ctx fiber.Ctx, numPackage stri
 	if status == "entregado" && podPhoto.Valid && podPhoto.String != "" {
 		pod = fiber.Map{
 			"verified":      true,
-			"photo_url":     podPhoto.String,
+			"photo_url":     h.storageSvc.SignURL(podPhoto.String),
 			"has_signature": podSig.Valid && podSig.String != "",
 			"evidence_hash": podHash.String,
 			"observation":   podObs.String,
@@ -608,6 +608,7 @@ func (h *TrackingHandler) ListIncidents(ctx fiber.Ctx) error {
 		); err != nil {
 			continue
 		}
+		signedEv := h.storageSvc.SignURL(ev)
 		item := fiber.Map{
 			"id":               id,
 			"order_id":         oid,
@@ -618,8 +619,8 @@ func (h *TrackingHandler) ListIncidents(ctx fiber.Ctx) error {
 			"status":           states.IncidentStatusLabel(st),
 			"status_code":      st,
 			"description":      desc,
-			"evidence":         ev,
-			"evidence_url":     ev,
+			"evidence":         signedEv,
+			"evidence_url":     signedEv,
 			"evidence_hash":    ehash,
 			"latitude":         lat,
 			"longitude":        lng,
@@ -690,6 +691,7 @@ func (h *TrackingHandler) GetIncidentByID(ctx fiber.Ctx) error {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not_found", "message": "Incidente no encontrado"})
 	}
 
+	signedEv := h.storageSvc.SignURL(ev)
 	data := fiber.Map{
 		"id":               id,
 		"order_id":         oid,
@@ -700,8 +702,8 @@ func (h *TrackingHandler) GetIncidentByID(ctx fiber.Ctx) error {
 		"status":           states.IncidentStatusLabel(st),
 		"status_code":      st,
 		"description":      desc,
-		"evidence":         ev,
-		"evidence_url":     ev,
+		"evidence":         signedEv,
+		"evidence_url":     signedEv,
 		"evidence_hash":    ehash,
 		"location":         fiber.Map{"latitude": lat, "longitude": lng},
 		"resolution_notes": resNotes,
@@ -814,18 +816,18 @@ func (h *TrackingHandler) ListActiveOrders(ctx fiber.Ctx) error {
 	list := make([]fiber.Map, 0)
 	for rows.Next() {
 		var (
-			oid                                uint
-			status, typeService                string
-			createAt                           time.Time
-			assignedAt                         sql.NullTime
-			estDist                            sql.NullFloat64
-			estDur                             sql.NullInt64
-			did                                sql.NullInt64
-			driverName, driverPhone            sql.NullString
-			plate, vtype                       string
-			lat, lng, speed                    sql.NullFloat64
-			recAt                              sql.NullTime
-			totalPkgs, deliveredPkgs           int
+			oid                      uint
+			status, typeService      string
+			createAt                 time.Time
+			assignedAt               sql.NullTime
+			estDist                  sql.NullFloat64
+			estDur                   sql.NullInt64
+			did                      sql.NullInt64
+			driverName, driverPhone  sql.NullString
+			plate, vtype             string
+			lat, lng, speed          sql.NullFloat64
+			recAt                    sql.NullTime
+			totalPkgs, deliveredPkgs int
 		)
 		if err := rows.Scan(
 			&oid, &status, &typeService, &createAt, &assignedAt, &estDist, &estDur,

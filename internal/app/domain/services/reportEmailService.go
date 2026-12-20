@@ -10,6 +10,7 @@ import (
 type ReportEmailService struct {
 	notifier         output.EmailNotifier
 	coordinatorEmail string
+	urlSigner        func(string) string
 }
 
 func NewReportEmailService(notifier output.EmailNotifier, coordinatorEmail string) *ReportEmailService {
@@ -19,19 +20,33 @@ func NewReportEmailService(notifier output.EmailNotifier, coordinatorEmail strin
 	}
 }
 
-func (s *ReportEmailService) HandleReportEvent(evt *events.ReportGeneratedEvent) error {
-	if evt.CoordinatorEmail == "" {
-		evt.CoordinatorEmail = s.coordinatorEmail
-	}
-	log.Printf("[EMAIL_SERVICE] Procesando [%s] pkg#%d -> %s", evt.EventType, evt.PackageID, evt.SenderEmail)
+func (s *ReportEmailService) SetURLSigner(signer func(string) string) {
+	s.urlSigner = signer
+}
 
-	switch evt.EventType {
+func (s *ReportEmailService) HandleReportEvent(evt *events.ReportGeneratedEvent) error {
+	payload := *evt
+	if payload.CoordinatorEmail == "" {
+		payload.CoordinatorEmail = s.coordinatorEmail
+	}
+	if s.urlSigner != nil {
+		if payload.PhotoDelivery != "" {
+			payload.PhotoDelivery = s.urlSigner(payload.PhotoDelivery)
+		}
+		if payload.SignatureReceived != nil && *payload.SignatureReceived != "" {
+			signedSig := s.urlSigner(*payload.SignatureReceived)
+			payload.SignatureReceived = &signedSig
+		}
+	}
+	log.Printf("[EMAIL_SERVICE] Procesando [%s] pkg#%d -> %s", payload.EventType, payload.PackageID, payload.SenderEmail)
+
+	switch payload.EventType {
 	case events.EventIncidentReport:
-		return s.notifier.SendIncidentReport(evt)
+		return s.notifier.SendIncidentReport(&payload)
 	case events.EventDeliveryReport:
-		return s.notifier.SendDeliveryReport(evt)
+		return s.notifier.SendDeliveryReport(&payload)
 	default:
-		return fmt.Errorf("tipo de evento desconocido: %s", evt.EventType)
+		return fmt.Errorf("tipo de evento desconocido: %s", payload.EventType)
 	}
 }
 

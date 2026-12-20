@@ -309,7 +309,7 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 			"delivery_id":     deliveryID,
 			"package_id":      req.PackageID,
 			"status":          "entregado",
-			"photo_delivery":  photoURL,
+			"photo_delivery":  h.storageSvc.SignURL(photoURL),
 			"evidence_hash":   evidenceHash,
 			"order_completed": orderCompleted,
 			"delivered_at":    deliveredAt.Format(time.RFC3339),
@@ -588,7 +588,7 @@ func (h *DeliveryHandler) ReportIncident(ctx fiber.Ctx) error {
 			"category":     category,
 			"severity":     severity,
 			"status":       "Abierto",
-			"evidence_url": evidenceURL,
+			"evidence_url": h.storageSvc.SignURLPtr(evidenceURL),
 			"latitude":     lat,
 			"longitude":    lng,
 		},
@@ -605,6 +605,8 @@ func (h *DeliveryHandler) GetPackageReportByPackageID(ctx fiber.Ctx) error {
 	if err != nil {
 		return h.handleError(ctx, err)
 	}
+	report.PhotoDelivery = h.storageSvc.SignURL(report.PhotoDelivery)
+	report.SignatureReceived = h.storageSvc.SignURLPtr(report.SignatureReceived)
 
 	return ctx.JSON(fiber.Map{"data": report})
 }
@@ -619,6 +621,8 @@ func (h *DeliveryHandler) GetPackageReportByReportID(ctx fiber.Ctx) error {
 	if err != nil {
 		return h.handleError(ctx, err)
 	}
+	report.PhotoDelivery = h.storageSvc.SignURL(report.PhotoDelivery)
+	report.SignatureReceived = h.storageSvc.SignURLPtr(report.SignatureReceived)
 
 	return ctx.JSON(fiber.Map{"data": report})
 }

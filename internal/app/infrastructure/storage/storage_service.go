@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -29,6 +30,7 @@ type StoredObject struct {
 type StorageService struct {
 	cfg        config.StorageConfig
 	httpClient *http.Client
+	cfSigner   *CloudFrontSigner
 }
 
 func NewStorageService(cfg config.StorageConfig) *StorageService {
@@ -42,10 +44,48 @@ func NewStorageService(cfg config.StorageConfig) *StorageService {
 		svc.cfg.LocalDir = "./uploads"
 	}
 	_ = os.MkdirAll(svc.cfg.LocalDir, 0o755)
+	if strings.TrimSpace(cfg.CloudFrontKeyPairID) != "" || strings.TrimSpace(cfg.CloudFrontPrivateKeyBase64) != "" {
+		signer, err := NewCloudFrontSigner(
+			cfg.PublicURL,
+			cfg.CloudFrontKeyPairID,
+			cfg.CloudFrontPrivateKeyBase64,
+			cfg.CloudFrontExpirationSeconds,
+		)
+		if err != nil {
+			log.Printf("[STORAGE] ERROR configurando CloudFront signer: %v", err)
+		} else {
+			svc.cfSigner = signer
+			log.Printf("[STORAGE] CloudFront signed URLs habilitado (exp=%ds)", cfg.CloudFrontExpirationSeconds)
+		}
+	}
 	if strings.EqualFold(cfg.Provider, "s3") {
 		_ = svc.ensureBucket()
 	}
 	return svc
+}
+
+func (s *StorageService) CloudFrontEnabled() bool {
+	return s != nil && s.cfSigner != nil
+}
+
+func (s *StorageService) SignURL(raw string) string {
+	if s == nil || s.cfSigner == nil || strings.TrimSpace(raw) == "" {
+		return raw
+	}
+	signed, err := s.cfSigner.SignURL(raw)
+	if err != nil {
+		log.Printf("[STORAGE] ERROR firmando URL CloudFront: %v", err)
+		return raw
+	}
+	return signed
+}
+
+func (s *StorageService) SignURLPtr(raw *string) *string {
+	if raw == nil || *raw == "" {
+		return raw
+	}
+	signed := s.SignURL(*raw)
+	return &signed
 }
 
 // SaveMedia accepts either an existing http(s)/relative URL (returns as-is with hash of URL)
@@ -58,6 +98,9 @@ func (s *StorageService) SaveMedia(raw string, folder string) (*StoredObject, er
 
 	// Already a stored URL/path
 	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") || strings.HasPrefix(trimmed, "/uploads/") {
+		if s.cfSigner != nil {
+			trimmed = s.cfSigner.StripSignature(trimmed)
+		}
 		sum := sha256.Sum256([]byte(trimmed))
 		return &StoredObject{
 			Key:         trimmed,

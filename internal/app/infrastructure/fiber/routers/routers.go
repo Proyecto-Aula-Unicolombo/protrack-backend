@@ -156,19 +156,19 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 
 	// External B2B Gateway (X-API-Key + Rate Limit + Idempotency + E-commerce Webhooks)
 	external := app.Group("/external")
-	SetExternalRouter(external, db, apiKeyService)
+	SetExternalRouter(external, db, apiKeyService, deps.StorageSvc)
 	external.Post("/webhooks/ecommerce/:platform/:senderId", b2bH.ReceiveEcommerceWebhook)
 
 	// Public API v1 (Auth + Public B2C Tracking)
 	apiv1 := app.Group("/api/v1")
 	SetAuthRouter(apiv1, db, jwtService)
-	SetPublicTrackingRouter(apiv1, db, jwtService)
+	SetPublicTrackingRouter(apiv1, db, jwtService, deps.StorageSvc)
 
 	// Protected Internal API v1 (JWT + RBAC)
 	SetUserRouter(apiv1, db, jwtService)
 	protected := apiv1.Group("", middleware.JWTAuth(jwtService))
 
-	SetPackageRouter(protected, db)
+	SetPackageRouter(protected, db, deps.StorageSvc)
 	SetTrackRouter(protected, db, hub)
 	SetVehicleRouter(protected, db)
 	SetOrderRouter(protected, db)

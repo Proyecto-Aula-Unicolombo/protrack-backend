@@ -5,6 +5,7 @@ import (
 	"fmt"
 	usepackages "protrack-backend/internal/app/application/UsePackages"
 	related "protrack-backend/internal/app/application/UsePackages/related"
+	"protrack-backend/internal/app/infrastructure/storage"
 	"protrack-backend/internal/middleware"
 	"protrack-backend/internal/utils"
 	"strconv"
@@ -47,6 +48,7 @@ type PackageHandler struct {
 	listPkgUC              *usepackages.ListPackagesUseCase
 	listPkgToCreateOrderUC *usepackages.ListPackagesToCreateOrderUseCase
 	db                     *sql.DB
+	storageSvc             *storage.StorageService
 }
 
 func NewPackageHandler(
@@ -69,6 +71,18 @@ func NewPackageHandler(
 		listPkgToCreateOrderUC: listPkgToCreateOrderUC,
 		db:                     conn,
 	}
+}
+
+func (h *PackageHandler) SetStorageService(svc *storage.StorageService) {
+	h.storageSvc = svc
+}
+
+func (h *PackageHandler) signPackageMedia(resp *usepackages.ResponsePackage) {
+	if resp == nil || resp.DeliveryInformation == nil || h.storageSvc == nil {
+		return
+	}
+	resp.DeliveryInformation.PhotoDelivery = h.storageSvc.SignURL(resp.DeliveryInformation.PhotoDelivery)
+	resp.DeliveryInformation.SignatureReceived = h.storageSvc.SignURLPtr(resp.DeliveryInformation.SignatureReceived)
 }
 
 func (h *PackageHandler) CreatePackage(ctx fiber.Ctx) error {
@@ -362,6 +376,7 @@ func (h *PackageHandler) ConsultPackageByNumPackage(ctx fiber.Ctx) error {
 	if err != nil {
 		return h.handleErrorConsultOrList(ctx, err)
 	}
+	h.signPackageMedia(response)
 
 	return ctx.JSON(response)
 }
@@ -394,6 +409,7 @@ func (h *PackageHandler) ConsultPackageByID(ctx fiber.Ctx) error {
 	if err != nil {
 		return h.handleErrorConsultOrList(ctx, err)
 	}
+	h.signPackageMedia(response)
 
 	return ctx.JSON(response)
 }

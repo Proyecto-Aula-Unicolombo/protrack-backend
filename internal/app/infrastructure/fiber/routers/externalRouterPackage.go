@@ -7,6 +7,7 @@ import (
 	"protrack-backend/internal/app/infrastructure/adapters"
 	externalHandler "protrack-backend/internal/app/infrastructure/fiber/handlers/externalHandler"
 	"protrack-backend/internal/app/infrastructure/fiber/handlers/handlerpackages"
+	"protrack-backend/internal/app/infrastructure/storage"
 	api_key "protrack-backend/internal/externalServices/services"
 	"protrack-backend/internal/middleware"
 	"time"
@@ -14,7 +15,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
-func SetExternalRouter(external fiber.Router, db *sql.DB, apiKeyService *api_key.APIKeyService) {
+func SetExternalRouter(external fiber.Router, db *sql.DB, apiKeyService *api_key.APIKeyService, storageSvc ...*storage.StorageService) {
 	senderHandler := externalHandler.NewSenderHandler(apiKeyService)
 	regLimiter := middleware.RateLimit(10, time.Minute, func(c fiber.Ctx) string { return "sender-reg:" + c.IP() })
 	external.Post("/senders/register", regLimiter, senderHandler.RegisterSender)
@@ -52,6 +53,9 @@ func SetExternalRouter(external fiber.Router, db *sql.DB, apiKeyService *api_key
 	packageHandler := handlerpackages.NewPackageHandler(
 		createPackageUseCase, cancelPackageUseCase, consultPackageUseCase, listPackagesUseCase, nil, db,
 	)
+	if len(storageSvc) > 0 {
+		packageHandler.SetStorageService(storageSvc[0])
+	}
 
 	api.Post("/packages", middleware.Idempotency(db, "b2b:create_package"), packageHandler.CreatePackage)
 	api.Put("/packages/:numPackage", packageHandler.UpdatePackage)

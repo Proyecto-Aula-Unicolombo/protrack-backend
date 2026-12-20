@@ -56,7 +56,7 @@ type MessagingBundle struct {
 	Close             func()
 }
 
-func InitServicesMessaging(ctx context.Context, cfg *config.Config, db *sql.DB) (*MessagingBundle, error) {
+func InitServicesMessaging(ctx context.Context, cfg *config.Config, db *sql.DB, urlSigner ...func(string) string) (*MessagingBundle, error) {
 	emailSender, err := smtp.NewEmailSender(&cfg.SMTP)
 	if err != nil {
 		return nil, err
@@ -64,6 +64,9 @@ func InitServicesMessaging(ctx context.Context, cfg *config.Config, db *sql.DB) 
 
 	dataFetcher := adapters.NewReportDataFetcherPostgres(db, cfg.CoordinatorEmail)
 	reportEmailSvc := services.NewReportEmailService(emailSender, cfg.CoordinatorEmail)
+	if len(urlSigner) > 0 && urlSigner[0] != nil {
+		reportEmailSvc.SetURLSigner(urlSigner[0])
+	}
 
 	provider := strings.ToLower(strings.TrimSpace(cfg.QueueProvider))
 	if provider == "" {

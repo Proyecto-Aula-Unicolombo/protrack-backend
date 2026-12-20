@@ -77,6 +77,7 @@ func (h *B2BPlatformHandler) UploadFile(ctx fiber.Ctx) error {
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "upload_failed", "message": err.Error()})
 	}
+	obj.URL = h.storageSvc.SignURL(obj.URL)
 	return ctx.Status(fiber.StatusCreated).JSON(fiber.Map{"data": obj})
 }
 

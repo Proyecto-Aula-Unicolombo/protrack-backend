@@ -34,7 +34,7 @@ func main() {
 
 	storageSvc := storage.NewStorageService(cfg.Storage)
 
-	messaging, err := utils.InitServicesMessaging(rootCtx, cfg, db)
+	messaging, err := utils.InitServicesMessaging(rootCtx, cfg, db, storageSvc.SignURL)
 	if err != nil {
 		log.Fatalf("[STARTUP] Error iniciando servicios de mensajería/SMTP: %v", err)
 	}

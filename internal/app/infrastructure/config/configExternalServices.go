@@ -51,14 +51,17 @@ type SMTPConfig struct {
 }
 
 type StorageConfig struct {
-	Provider  string // "s3" (MinIO/AWS S3) or "local"
-	Endpoint  string // e.g. http://minio:9000
-	PublicURL string // e.g. https://cdn.protrack.co/protrack-media or /uploads
-	Bucket    string
-	AccessKey string
-	SecretKey string
-	Region    string
-	LocalDir  string
+	Provider                    string // "s3" (MinIO/AWS S3) or "local"
+	Endpoint                    string // e.g. http://minio:9000
+	PublicURL                   string // e.g. https://cdn.protrack.co or /uploads
+	Bucket                      string
+	AccessKey                   string
+	SecretKey                   string
+	Region                      string
+	LocalDir                    string
+	CloudFrontKeyPairID         string
+	CloudFrontPrivateKeyBase64  string
+	CloudFrontExpirationSeconds int
 }
 
 type MapsConfig struct {
@@ -144,14 +147,17 @@ func Load() *Config {
 			From:     getEnv("SMTP_FROM", "notificaciones@protrack.co"),
 		},
 		Storage: StorageConfig{
-			Provider:  getEnv("STORAGE_PROVIDER", "local"),
-			Endpoint:  strings.TrimRight(getEnv("S3_ENDPOINT", "http://minio:9000"), "/"),
-			PublicURL: strings.TrimRight(getEnv("STORAGE_PUBLIC_URL", "/uploads"), "/"),
-			Bucket:    getEnv("S3_BUCKET", "protrack-media"),
-			AccessKey: getEnv("S3_ACCESS_KEY", "protrackadmin"),
-			SecretKey: getEnv("S3_SECRET_KEY", "protracksecret123"),
-			Region:    getEnv("S3_REGION", "us-east-1"),
-			LocalDir:  getEnv("STORAGE_LOCAL_DIR", "./uploads"),
+			Provider:                    getEnv("STORAGE_PROVIDER", "local"),
+			Endpoint:                    strings.TrimRight(getEnv("S3_ENDPOINT", "http://minio:9000"), "/"),
+			PublicURL:                   strings.TrimRight(getEnv("STORAGE_PUBLIC_URL", "/uploads"), "/"),
+			Bucket:                      getEnv("S3_BUCKET", "protrack-media"),
+			AccessKey:                   getEnv("S3_ACCESS_KEY", "protrackadmin"),
+			SecretKey:                   getEnv("S3_SECRET_KEY", "protracksecret123"),
+			Region:                      getEnv("S3_REGION", "us-east-1"),
+			LocalDir:                    getEnv("STORAGE_LOCAL_DIR", "./uploads"),
+			CloudFrontKeyPairID:         getEnv("CLOUDFRONT_KEY_PAIR_ID", ""),
+			CloudFrontPrivateKeyBase64:  getEnv("CLOUDFRONT_PRIVATE_KEY_BASE64", ""),
+			CloudFrontExpirationSeconds: getEnvInt("CLOUDFRONT_URL_EXPIRATION_SECONDS", 300),
 		},
 		Maps: MapsConfig{
 			OSRMURL:      strings.TrimRight(getEnv("OSRM_URL", "https://router.project-osrm.org"), "/"),
