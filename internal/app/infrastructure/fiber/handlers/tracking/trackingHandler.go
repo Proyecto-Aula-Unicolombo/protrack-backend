@@ -881,6 +881,8 @@ func (h *TrackingHandler) handleError(ctx fiber.Ctx, err error) error {
 		return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden", "message": err.Error()})
 	case errors.Is(err, tracking.ErrOrderNotFound), errors.Is(err, repository.ErrPackageNotFound):
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not_found", "message": err.Error()})
+	case errors.Is(err, tracking.ErrOrderNotInProgress):
+		return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "conflict", "message": err.Error()})
 	default:
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "internal_error", "message": "Error procesando solicitud de trazabilidad"})
 	}
