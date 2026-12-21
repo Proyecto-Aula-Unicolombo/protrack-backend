@@ -46,6 +46,7 @@ func main() {
 	}
 
 	routers.SetupRouters(app, routers.RouterDeps{
+		Ctx:               rootCtx,
 		DB:                db,
 		Cfg:               cfg,
 		GenerateReportSvc: messaging.GenerateReportSvc,

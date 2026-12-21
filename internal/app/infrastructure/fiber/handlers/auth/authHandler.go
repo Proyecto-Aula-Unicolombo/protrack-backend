@@ -193,7 +193,9 @@ func (h *AuthHandler) Me(ctx fiber.Ctx) error {
 	var phone, license sql.NullString
 	var driverID, senderID sql.NullInt64
 	var tName, tSlug, tPlan, tPrimary, tSecondary, tCurr, tTZ, tPrefix string
-	var tLogo sql.NullString
+	var tLogo, subStatus sql.NullString
+	var trialEnds, periodEnd sql.NullTime
+	var cancelAtEnd sql.NullBool
 	var tTaxRate, tLat, tLng float64
 	var tActive bool
 	var tFeaturesRaw []byte
@@ -205,9 +207,11 @@ func (h *AuthHandler) Me(ctx fiber.Ctx) error {
 		       COALESCE(t.primary_color, '#0B5FFF'), COALESCE(t.secondary_color, '#0F172A'),
 		       COALESCE(t.currency, 'COP'), COALESCE(t.timezone, 'America/Bogota'),
 		       COALESCE(t.tax_rate, 0.19), COALESCE(t.default_lat, 10.3910), COALESCE(t.default_lng, -75.4794),
-		       COALESCE(t.package_prefix, 'PTK'), COALESCE(t.is_active, true), COALESCE(t.features, '{}'::jsonb)
+		       COALESCE(t.package_prefix, 'PTK'), COALESCE(t.is_active, true), COALESCE(t.features, '{}'::jsonb),
+		       t.trial_ends_at, ts.status, ts.current_period_end, ts.cancel_at_period_end
 		FROM users u
 		JOIN tenants t ON t.id = u.tenant_id
+		LEFT JOIN tenant_subscriptions ts ON ts.tenant_id = t.id
 		LEFT JOIN drivers d ON d.iduser = u.id
 		LEFT JOIN senders s ON s.user_id = u.id AND s.tenant_id = u.tenant_id
 		WHERE u.id = $1
@@ -217,6 +221,7 @@ func (h *AuthHandler) Me(ctx fiber.Ctx) error {
 		&tName, &tSlug, &tPlan, &tLogo,
 		&tPrimary, &tSecondary, &tCurr, &tTZ,
 		&tTaxRate, &tLat, &tLng, &tPrefix, &tActive, &tFeaturesRaw,
+		&trialEnds, &subStatus, &periodEnd, &cancelAtEnd,
 	)
 	if err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{
@@ -235,27 +240,37 @@ func (h *AuthHandler) Me(ctx fiber.Ctx) error {
 	features := map[string]interface{}{}
 	_ = json.Unmarshal(tFeaturesRaw, &features)
 
+	tenantPayload := fiber.Map{
+		"id":                   resp.TenantID,
+		"name":                 tName,
+		"slug":                 tSlug,
+		"plan":                 tPlan,
+		"logo_url":             tLogo.String,
+		"primary_color":        tPrimary,
+		"secondary_color":      tSecondary,
+		"currency":             tCurr,
+		"timezone":             tTZ,
+		"tax_rate":             tTaxRate,
+		"default_lat":          tLat,
+		"default_lng":          tLng,
+		"package_prefix":       tPrefix,
+		"is_active":            tActive,
+		"features":             features,
+		"subscription_status":  subStatus.String,
+		"cancel_at_period_end": cancelAtEnd.Bool,
+	}
+	if trialEnds.Valid {
+		tenantPayload["trial_ends_at"] = trialEnds.Time.Format(time.RFC3339)
+	}
+	if periodEnd.Valid {
+		tenantPayload["current_period_end"] = periodEnd.Time.Format(time.RFC3339)
+	}
+
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
 		"user":         resp,
 		"phone_number": phone.String,
 		"num_licence":  license.String,
-		"tenant": fiber.Map{
-			"id":              resp.TenantID,
-			"name":            tName,
-			"slug":            tSlug,
-			"plan":            tPlan,
-			"logo_url":        tLogo.String,
-			"primary_color":   tPrimary,
-			"secondary_color": tSecondary,
-			"currency":        tCurr,
-			"timezone":        tTZ,
-			"tax_rate":        tTaxRate,
-			"default_lat":     tLat,
-			"default_lng":     tLng,
-			"package_prefix":  tPrefix,
-			"is_active":       tActive,
-			"features":        features,
-		},
+		"tenant":       tenantPayload,
 	})
 }
 

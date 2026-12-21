@@ -1,7 +1,6 @@
 package saashandler
 
 import (
-	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -11,6 +10,7 @@ import (
 	"protrack-backend/internal/app/infrastructure/adapters/output/smtp"
 	"protrack-backend/internal/app/infrastructure/adapters/ws"
 	"protrack-backend/internal/app/infrastructure/config"
+	"protrack-backend/internal/app/infrastructure/saas"
 	"protrack-backend/internal/app/infrastructure/security"
 	"protrack-backend/internal/middleware"
 	"protrack-backend/internal/utils"
@@ -587,6 +587,7 @@ func (h *SaaSHandler) UpdateTenant(ctx fiber.Ctx) error {
 	var req struct {
 		Name                *string  `json:"name"`
 		Plan                *string  `json:"plan"`
+		SyncPlanLimits      *bool    `json:"sync_plan_limits"`
 		MonthlyPackageLimit *int     `json:"monthly_package_limit"`
 		MaxDrivers          *int     `json:"max_drivers"`
 		APIRateLimit        *int     `json:"api_rate_limit"`
@@ -600,6 +601,43 @@ func (h *SaaSHandler) UpdateTenant(ctx fiber.Ctx) error {
 	if err := ctx.Bind().Body(&req); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_request"})
 	}
+
+	// Auto-sync limits, features and subscription when plan changes (unless caller explicitly opted out)
+	shouldSync := req.Plan != nil && strings.TrimSpace(*req.Plan) != "" && (req.SyncPlanLimits == nil || *req.SyncPlanLimits)
+	var syncedFeatures []byte
+	if shouldSync {
+		planCode := strings.ToLower(strings.TrimSpace(*req.Plan))
+		var pPkg, pDrv, pRate, pStor int
+		var pPrice float64
+		if err := h.db.QueryRowContext(ctx.Context(), `
+			SELECT monthly_package_limit, max_drivers, api_rate_limit, storage_limit_mb, monthly_price_cop, features
+			FROM saas_plans WHERE code = $1
+		`, planCode).Scan(&pPkg, &pDrv, &pRate, &pStor, &pPrice, &syncedFeatures); err != nil {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_plan"})
+		}
+		if req.MonthlyPackageLimit == nil {
+			req.MonthlyPackageLimit = &pPkg
+		}
+		if req.MaxDrivers == nil {
+			req.MaxDrivers = &pDrv
+		}
+		if req.APIRateLimit == nil {
+			req.APIRateLimit = &pRate
+		}
+		if req.StorageLimitMB == nil {
+			req.StorageLimitMB = &pStor
+		}
+		_, _ = h.db.ExecContext(ctx.Context(), `
+			INSERT INTO tenant_subscriptions (tenant_id, plan_code, status, billing_cycle, price_cop, current_period_end)
+			VALUES ($1, $2, 'active', 'monthly', $3, CURRENT_TIMESTAMP + INTERVAL '30 days')
+			ON CONFLICT (tenant_id) DO UPDATE SET
+				plan_code = EXCLUDED.plan_code,
+				price_cop = EXCLUDED.price_cop,
+				updated_at = CURRENT_TIMESTAMP
+		`, tid, planCode, pPrice)
+		req.Plan = &planCode
+	}
+
 	_, err = h.db.ExecContext(ctx.Context(), `
 		UPDATE tenants SET
 			name = COALESCE($1, name),
@@ -613,15 +651,17 @@ func (h *SaaSHandler) UpdateTenant(ctx fiber.Ctx) error {
 			currency = COALESCE($9, currency),
 			tax_rate = COALESCE($10, tax_rate),
 			package_prefix = COALESCE($11, package_prefix),
+			features = COALESCE($12, features),
 			updated_at = CURRENT_TIMESTAMP
-		WHERE id = $12
+		WHERE id = $13
 	`, req.Name, req.Plan, req.MonthlyPackageLimit, req.MaxDrivers, req.APIRateLimit, req.StorageLimitMB,
-		req.CustomDomain, req.CoordinatorEmail, req.Currency, req.TaxRate, req.PackagePrefix, tid)
+		req.CustomDomain, req.CoordinatorEmail, req.Currency, req.TaxRate, req.PackagePrefix,
+		nullableJSON(syncedFeatures), tid)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "update_failed", "message": err.Error()})
 	}
 	middleware.InvalidateTenantAuthCache(uint(tid))
-	return ctx.JSON(fiber.Map{"message": "Tenant actualizado correctamente"})
+	return ctx.JSON(fiber.Map{"message": "Tenant actualizado correctamente", "plan_synced": shouldSync})
 }
 
 func (h *SaaSHandler) ToggleTenantStatus(ctx fiber.Ctx) error {
@@ -806,6 +846,7 @@ func (h *SaaSHandler) UpdateOwnTenantSettings(ctx fiber.Ctx) error {
 		LogoURL          *string  `json:"logo_url"`
 		PrimaryColor     *string  `json:"primary_color"`
 		SecondaryColor   *string  `json:"secondary_color"`
+		CustomDomain     *string  `json:"custom_domain"`
 		SupportEmail     *string  `json:"support_email"`
 		SupportPhone     *string  `json:"support_phone"`
 		CoordinatorEmail *string  `json:"coordinator_email"`
@@ -821,28 +862,40 @@ func (h *SaaSHandler) UpdateOwnTenantSettings(ctx fiber.Ctx) error {
 	if err := ctx.Bind().Body(&req); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_request"})
 	}
+	// Custom domain requires Enterprise feature flag
+	if req.CustomDomain != nil && strings.TrimSpace(*req.CustomDomain) != "" && !middleware.IsSuperAdmin(ctx) {
+		if !saas.NewQuotaService(h.db).HasFeature(ctx.Context(), tid, "custom_domain") {
+			return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"error":         "feature_disabled",
+				"feature":       "custom_domain",
+				"required_plan": "enterprise",
+				"message":       "El dominio propio requiere el plan ENTERPRISE.",
+			})
+		}
+	}
 	_, err = h.db.ExecContext(ctx.Context(), `
 		UPDATE tenants SET
 			name = COALESCE($1, name),
 			logo_url = COALESCE($2, logo_url),
 			primary_color = COALESCE($3, primary_color),
 			secondary_color = COALESCE($4, secondary_color),
-			support_email = COALESCE($5, support_email),
-			support_phone = COALESCE($6, support_phone),
-			coordinator_email = COALESCE($7, coordinator_email),
-			tax_id = COALESCE($8, tax_id),
-			address = COALESCE($9, address),
-			timezone = COALESCE($10, timezone),
-			currency = COALESCE($11, currency),
-			tax_rate = COALESCE($12, tax_rate),
-			default_lat = COALESCE($13, default_lat),
-			default_lng = COALESCE($14, default_lng),
-			package_prefix = COALESCE($15, package_prefix),
+			custom_domain = COALESCE($5, custom_domain),
+			support_email = COALESCE($6, support_email),
+			support_phone = COALESCE($7, support_phone),
+			coordinator_email = COALESCE($8, coordinator_email),
+			tax_id = COALESCE($9, tax_id),
+			address = COALESCE($10, address),
+			timezone = COALESCE($11, timezone),
+			currency = COALESCE($12, currency),
+			tax_rate = COALESCE($13, tax_rate),
+			default_lat = COALESCE($14, default_lat),
+			default_lng = COALESCE($15, default_lng),
+			package_prefix = COALESCE($16, package_prefix),
 			updated_at = CURRENT_TIMESTAMP
-		WHERE id = $16
-	`, req.Name, req.LogoURL, req.PrimaryColor, req.SecondaryColor, req.SupportEmail, req.SupportPhone,
-		req.CoordinatorEmail, req.TaxID, req.Address, req.Timezone, req.Currency, req.TaxRate,
-		req.DefaultLat, req.DefaultLng, req.PackagePrefix, tid)
+		WHERE id = $17
+	`, req.Name, req.LogoURL, req.PrimaryColor, req.SecondaryColor, req.CustomDomain,
+		req.SupportEmail, req.SupportPhone, req.CoordinatorEmail, req.TaxID, req.Address,
+		req.Timezone, req.Currency, req.TaxRate, req.DefaultLat, req.DefaultLng, req.PackagePrefix, tid)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "update_failed"})
 	}
@@ -1112,14 +1165,18 @@ func (h *SaaSHandler) ChangePlan(ctx fiber.Ctx) error {
 	tax := subtotal * 0.19
 	total := subtotal + tax
 	invNum := fmt.Sprintf("SAAS-%d-%d", tid, time.Now().UTC().Unix())
-	checkoutURL := fmt.Sprintf("%s/configuracion?saas_invoice=%s", h.cfg.PublicBaseURL, invNum)
+	checkoutURL := fmt.Sprintf("%s/configuracion/empresa?saas_invoice=%s", h.cfg.PublicBaseURL, invNum)
 	if h.cfg.Payments.WompiPublicKey != "" {
 		amountCents := int64(total * 100)
 		sigRaw := fmt.Sprintf("%s%dCOP%s", invNum, amountCents, h.cfg.Payments.WompiIntegrity)
 		sigHash := sha256.Sum256([]byte(sigRaw))
+		base := h.cfg.Payments.WompiBaseURL
+		if base == "" {
+			base = "https://checkout.wompi.co/p"
+		}
 		checkoutURL = fmt.Sprintf(
-			"https://checkout.wompi.co/p/?public-key=%s&currency=COP&amount-in-cents=%d&reference=%s&signature:integrity=%s",
-			h.cfg.Payments.WompiPublicKey, amountCents, invNum, hex.EncodeToString(sigHash[:]),
+			"%s/?public-key=%s&currency=COP&amount-in-cents=%d&reference=%s&signature:integrity=%s",
+			strings.TrimRight(base, "/"), h.cfg.Payments.WompiPublicKey, amountCents, invNum, hex.EncodeToString(sigHash[:]),
 		)
 	}
 
@@ -1160,31 +1217,68 @@ func (h *SaaSHandler) ChangePlan(ctx fiber.Ctx) error {
 	})
 }
 
-// PaymentWebhook verifies HMAC signature and activates a tenant's SaaS subscription invoice.
-func (h *SaaSHandler) PaymentWebhook(ctx fiber.Ctx) error {
-	rawBody := ctx.Body()
-	sig := strings.TrimSpace(ctx.Get("X-Payment-Signature"))
-	if h.cfg.Payments.WebhookSecret == "" || sig == "" {
-		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "missing_signature"})
+// CancelSubscription marks the tenant's subscription to cancel at the end of the current period.
+func (h *SaaSHandler) CancelSubscription(ctx fiber.Ctx) error {
+	tid, err := middleware.WriteTenantID(ctx)
+	if err != nil {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "missing_tenant"})
 	}
-	mac := hmac.New(sha256.New, []byte(h.cfg.Payments.WebhookSecret))
-	mac.Write(rawBody)
-	expected := hex.EncodeToString(mac.Sum(nil))
-	if !hmac.Equal([]byte(sig), []byte(expected)) {
-		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "invalid_signature"})
+	if tid == 1 {
+		return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "cannot_cancel_root", "message": "No puedes cancelar la suscripción raíz"})
 	}
+	res, err := h.db.ExecContext(ctx.Context(), `
+		UPDATE tenant_subscriptions
+		SET cancel_at_period_end = true, updated_at = CURRENT_TIMESTAMP
+		WHERE tenant_id = $1
+	`, tid)
+	if err != nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "cancel_failed"})
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "subscription_not_found"})
+	}
+	return ctx.JSON(fiber.Map{"message": "La suscripción se cancelará al finalizar el periodo actual", "cancel_at_period_end": true})
+}
 
-	var payload struct {
-		InvoiceNumber string `json:"invoice_number"`
-		Status        string `json:"status"`
-		Gateway       string `json:"gateway"`
-		ExternalRef   string `json:"external_ref"`
+// ReactivateSubscription clears cancel_at_period_end on the tenant's subscription.
+func (h *SaaSHandler) ReactivateSubscription(ctx fiber.Ctx) error {
+	tid, err := middleware.WriteTenantID(ctx)
+	if err != nil {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "missing_tenant"})
 	}
-	if err := json.Unmarshal(rawBody, &payload); err != nil || payload.InvoiceNumber == "" {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_payload"})
+	res, err := h.db.ExecContext(ctx.Context(), `
+		UPDATE tenant_subscriptions
+		SET cancel_at_period_end = false, updated_at = CURRENT_TIMESTAMP
+		WHERE tenant_id = $1
+	`, tid)
+	if err != nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "reactivate_failed"})
 	}
-	if !strings.EqualFold(payload.Status, "approved") && !strings.EqualFold(payload.Status, "paid") {
-		return ctx.JSON(fiber.Map{"message": "Evento registrado sin activación"})
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "subscription_not_found"})
+	}
+	return ctx.JSON(fiber.Map{"message": "Renovación automática reactivada", "cancel_at_period_end": false})
+}
+
+// PaymentWebhook verifies Wompi native, Stripe native, or custom HMAC webhook signatures
+// and activates the tenant's SaaS subscription invoice atomically.
+func (h *SaaSHandler) PaymentWebhook(ctx fiber.Ctx) error {
+	event, err := saas.VerifyAndParsePaymentWebhook(
+		h.cfg.Payments.WompiWebhookSecret,
+		h.cfg.Payments.StripeWebhookSecret,
+		h.cfg.Payments.WebhookSecret,
+		func(k string) string { return ctx.Get(k) },
+		ctx.Body(),
+	)
+	if err != nil {
+		status := fiber.StatusUnauthorized
+		if errors.Is(err, saas.ErrWebhookPayloadInvalid) {
+			status = fiber.StatusBadRequest
+		}
+		return ctx.Status(status).JSON(fiber.Map{"error": err.Error()})
+	}
+	if event.Status != "paid" {
+		return ctx.JSON(fiber.Map{"message": "Evento registrado sin activación", "status": event.Status, "gateway": event.Gateway})
 	}
 
 	tx, err := h.db.BeginTx(ctx.Context(), nil)
@@ -1201,7 +1295,7 @@ func (h *SaaSHandler) PaymentWebhook(ctx fiber.Ctx) error {
 		UPDATE saas_invoices SET status = 'paid', gateway = $1, external_ref = $2, paid_at = CURRENT_TIMESTAMP
 		WHERE invoice_number = $3 AND status <> 'paid'
 		RETURNING tenant_id, plan_code, billing_cycle, subtotal, period_end
-	`, payload.Gateway, payload.ExternalRef, payload.InvoiceNumber).Scan(&tid, &planCode, &cycle, &subtotal, &pEnd)
+	`, event.Gateway, event.ExternalRef, event.InvoiceNumber).Scan(&tid, &planCode, &cycle, &subtotal, &pEnd)
 	if err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "invoice_not_found_or_paid"})
 	}
@@ -1214,22 +1308,30 @@ func (h *SaaSHandler) PaymentWebhook(ctx fiber.Ctx) error {
 	`, planCode).Scan(&pkgLim, &drvLim, &rateLim, &storLim, &feat); err == nil {
 		_, _ = tx.ExecContext(ctx.Context(), `
 			UPDATE tenants SET plan = $1, monthly_package_limit = $2, max_drivers = $3, api_rate_limit = $4,
-			                   storage_limit_mb = $5, features = $6, is_active = true, suspended_at = NULL, updated_at = CURRENT_TIMESTAMP
+			                   storage_limit_mb = $5, features = $6, is_active = true, suspended_at = NULL, suspended_reason = NULL, updated_at = CURRENT_TIMESTAMP
 			WHERE id = $7
 		`, planCode, pkgLim, drvLim, rateLim, storLim, feat, tid)
 		_, _ = tx.ExecContext(ctx.Context(), `
-			INSERT INTO tenant_subscriptions (tenant_id, plan_code, status, billing_cycle, price_cop, current_period_end, gateway, external_ref)
-			VALUES ($1, $2, 'active', $3, $4, $5, $6, $7)
+			INSERT INTO tenant_subscriptions (tenant_id, plan_code, status, billing_cycle, price_cop, current_period_end, cancel_at_period_end, gateway, external_ref)
+			VALUES ($1, $2, 'active', $3, $4, $5, false, $6, $7)
 			ON CONFLICT (tenant_id) DO UPDATE SET plan_code = EXCLUDED.plan_code, status = 'active',
 			billing_cycle = EXCLUDED.billing_cycle, price_cop = EXCLUDED.price_cop,
-			current_period_end = EXCLUDED.current_period_end, gateway = EXCLUDED.gateway, external_ref = EXCLUDED.external_ref, updated_at = CURRENT_TIMESTAMP
-		`, tid, planCode, cycle, subtotal, pEnd, payload.Gateway, payload.ExternalRef)
+			current_period_end = EXCLUDED.current_period_end, cancel_at_period_end = false,
+			gateway = EXCLUDED.gateway, external_ref = EXCLUDED.external_ref, updated_at = CURRENT_TIMESTAMP
+		`, tid, planCode, cycle, subtotal, pEnd, event.Gateway, event.ExternalRef)
 	}
 	if err := tx.Commit(); err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "commit_failed"})
 	}
 	middleware.InvalidateTenantAuthCache(tid)
-	return ctx.JSON(fiber.Map{"message": "Suscripción activada correctamente", "tenant_id": tid, "plan": planCode})
+	return ctx.JSON(fiber.Map{"message": "Suscripción activada correctamente", "tenant_id": tid, "plan": planCode, "gateway": event.Gateway})
+}
+
+func nullableJSON(b []byte) interface{} {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
 }
 
 func sanitizeSlug(raw string) string {

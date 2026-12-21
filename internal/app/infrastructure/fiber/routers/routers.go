@@ -1,6 +1,7 @@
 package routers
 
 import (
+	"context"
 	"database/sql"
 	"net/http"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	b2bHandler "protrack-backend/internal/app/infrastructure/fiber/handlers/b2b"
 	routingHandler "protrack-backend/internal/app/infrastructure/fiber/handlers/routing"
 	saasHandler "protrack-backend/internal/app/infrastructure/fiber/handlers/saas"
+	"protrack-backend/internal/app/infrastructure/saas"
 	"protrack-backend/internal/app/infrastructure/storage"
 	"protrack-backend/internal/externalServices/auth"
 	"protrack-backend/internal/externalServices/services"
@@ -27,6 +29,7 @@ import (
 )
 
 type RouterDeps struct {
+	Ctx               context.Context
 	DB                *sql.DB
 	Cfg               *config.Config
 	GenerateReportSvc *internalServices.GenerateReportService
@@ -156,7 +159,13 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 	go hub.Run()
 	app.Get("/api/v1/ws", hub.HandleWebSocketConnection)
 
-	// Platform Handlers
+	// Start periodic trial / subscription expiration & dunning worker when app context is provided
+	if deps.Ctx != nil && db != nil {
+		saas.NewSubscriptionWorker(db, hub).Start(deps.Ctx, 15*time.Minute)
+	}
+
+	// Platform Handlers & Quota / Feature Flag Guard
+	quotaSvc := saas.NewQuotaService(db)
 	b2bH := b2bHandler.NewB2BPlatformHandler(db, apiKeyService, deps.StorageSvc, deps.EmailSender, cfg)
 	saasH := saasHandler.NewSaaSHandler(db, cfg, deps.EmailSender, hub)
 
@@ -219,14 +228,14 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 	analyticsH := analyticsHandler.NewAnalyticsHandler(db, auditSvc)
 	adminCoord := middleware.RequireRoles("admin", "coord")
 	protected.Get("/analytics/kpis", adminCoord, analyticsH.GetKPIs)
-	protected.Get("/reports/export", adminCoord, analyticsH.ExportReport)
-	protected.Get("/audit-logs", middleware.RequireRoles("admin"), analyticsH.ListAuditLogs)
+	protected.Get("/reports/export", adminCoord, quotaSvc.RequireFeature("audit_export"), analyticsH.ExportReport)
+	protected.Get("/audit-logs", middleware.RequireRoles("admin"), quotaSvc.RequireFeature("audit_export"), analyticsH.ListAuditLogs)
 
 	// Intelligence, Route Optimization (VRP), Dynamic ETA & Geocoding (Horizon 2)
 	routingH := routingHandler.NewRoutingHandler(db, cfg.Maps)
 	routingGroup := protected.Group("/routing")
-	routingGroup.Post("/optimize", adminCoord, routingH.OptimizeRoute)
-	routingGroup.Post("/auto-assign", adminCoord, routingH.SuggestAssignment)
+	routingGroup.Post("/optimize", adminCoord, quotaSvc.RequireFeature("vrp_routing"), routingH.OptimizeRoute)
+	routingGroup.Post("/auto-assign", adminCoord, quotaSvc.RequireFeature("vrp_routing"), routingH.SuggestAssignment)
 	routingGroup.Get("/order/:id/eta", middleware.RequireRoles("admin", "coord", "driver"), routingH.GetOrderETA)
 	routingGroup.Get("/geocode", middleware.RequireRoles("admin", "coord", "driver"), routingH.ForwardGeocode)
 	routingGroup.Get("/reverse", middleware.RequireRoles("admin", "coord", "driver"), routingH.ReverseGeocode)
@@ -238,8 +247,8 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 	sendersGroup.Post("/:id/rotate-key", b2bH.RotateSenderKey)
 	sendersGroup.Patch("/:id/status", b2bH.ToggleSenderStatus)
 
-	// B2B Self-Service Portal (for role="sender" + admins)
-	b2bPortal := protected.Group("/b2b", middleware.RequireRoles("sender", "admin", "coord"))
+	// B2B Self-Service Portal (for role="sender" + admins; gated by b2b_portal feature)
+	b2bPortal := protected.Group("/b2b", middleware.RequireRoles("sender", "admin", "coord"), quotaSvc.RequireFeature("b2b_portal"))
 	b2bPortal.Get("/me", b2bH.B2BPortalProfile)
 	b2bPortal.Post("/rotate-key", b2bH.B2BPortalRotateOwnKey)
 	b2bPortal.Get("/analytics", b2bH.B2BPortalAnalytics)
@@ -250,13 +259,13 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 	invoicesGroup.Post("/generate", b2bH.GenerateInvoice)
 	invoicesGroup.Post("/:id/pay", adminCoord, b2bH.MarkInvoicePaid)
 
-	// Omnichannel Notifications (Horizon 3: Email, Push, WhatsApp, SMS)
+	// Omnichannel Notifications (Horizon 3: Email always; WhatsApp/SMS/Push gated by omnichannel feature inside handler)
 	notifGroup := protected.Group("/notifications", adminCoord)
 	notifGroup.Get("/", b2bH.ListNotifications)
 	notifGroup.Post("/send", b2bH.SendNotification)
 
-	// E-Commerce Integrations (Horizon 4: Shopify, WooCommerce, VTEX)
-	ecomGroup := protected.Group("/integrations/ecommerce", adminCoord)
+	// E-Commerce Integrations (Horizon 4: Shopify, WooCommerce, VTEX; gated by ecommerce feature)
+	ecomGroup := protected.Group("/integrations/ecommerce", adminCoord, quotaSvc.RequireFeature("ecommerce"))
 	ecomGroup.Get("/", b2bH.ListEcommerceIntegrations)
 	ecomGroup.Post("/", b2bH.CreateEcommerceIntegration)
 
@@ -270,6 +279,8 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 	tenantGroup.Post("/invitations", saasH.CreateInvitation)
 	tenantGroup.Get("/subscription", saasH.GetSubscription)
 	tenantGroup.Post("/subscription/change-plan", saasH.ChangePlan)
+	tenantGroup.Post("/subscription/cancel", saasH.CancelSubscription)
+	tenantGroup.Post("/subscription/reactivate", saasH.ReactivateSubscription)
 	tenantGroup.Get("/export", saasH.ExportOwnTenantData)
 
 	// Multi-Tenant SaaS Platform Administration — STRICTLY SUPERADMIN ONLY!

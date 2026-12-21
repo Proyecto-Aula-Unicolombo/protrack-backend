@@ -125,6 +125,9 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 				data, _ := io.ReadAll(f)
 				_ = f.Close()
 				if h.storageSvc != nil && len(data) > 0 {
+					if err := quotaSvc.CheckStorageQuota(ctx.Context(), callerTenantID, int64(len(data))); err != nil {
+						return ctx.Status(fiber.StatusPaymentRequired).JSON(fiber.Map{"error": "storage_quota_exceeded", "message": err.Error()})
+					}
 					obj, err := h.storageSvc.SaveBytesForTenant(callerTenantID, data, "signatures", filepath.Ext(sigFile.Filename), sigFile.Header.Get("Content-Type"))
 					if err == nil {
 						quotaSvc.RecordStorageUsage(ctx.Context(), callerTenantID, int64(obj.SizeBytes))
@@ -153,6 +156,11 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 	photoURL := req.PhotoDelivery
 	var evidenceHash string
 	if h.storageSvc != nil {
+		if est := saas.EstimateBase64Bytes(req.PhotoDelivery); est > 0 {
+			if err := quotaSvc.CheckStorageQuota(ctx.Context(), callerTenantID, est); err != nil {
+				return ctx.Status(fiber.StatusPaymentRequired).JSON(fiber.Map{"error": "storage_quota_exceeded", "message": err.Error()})
+			}
+		}
 		obj, err := h.storageSvc.SaveMediaForTenant(callerTenantID, req.PhotoDelivery, "pod")
 		if err != nil {
 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -168,6 +176,11 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 	var sigURL *string
 	if req.SignatureReceived != nil && strings.TrimSpace(*req.SignatureReceived) != "" {
 		if h.storageSvc != nil {
+			if est := saas.EstimateBase64Bytes(*req.SignatureReceived); est > 0 {
+				if err := quotaSvc.CheckStorageQuota(ctx.Context(), callerTenantID, est); err != nil {
+					return ctx.Status(fiber.StatusPaymentRequired).JSON(fiber.Map{"error": "storage_quota_exceeded", "message": err.Error()})
+				}
+			}
 			if obj, err := h.storageSvc.SaveMediaForTenant(callerTenantID, *req.SignatureReceived, "signatures"); err == nil {
 				quotaSvc.RecordStorageUsage(ctx.Context(), callerTenantID, int64(obj.SizeBytes))
 				sigURL = &obj.URL
@@ -408,6 +421,11 @@ func (h *DeliveryHandler) ReportIncident(ctx fiber.Ctx) error {
 	var evidenceHash *string
 	if req.PhotoEvidence != nil && strings.TrimSpace(*req.PhotoEvidence) != "" {
 		if h.storageSvc != nil {
+			if est := saas.EstimateBase64Bytes(*req.PhotoEvidence); est > 0 {
+				if err := quotaSvc.CheckStorageQuota(ctx.Context(), callerTenantID, est); err != nil {
+					return ctx.Status(fiber.StatusPaymentRequired).JSON(fiber.Map{"error": "storage_quota_exceeded", "message": err.Error()})
+				}
+			}
 			obj, err := h.storageSvc.SaveMediaForTenant(callerTenantID, *req.PhotoEvidence, "incidents")
 			if err != nil {
 				return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_evidence", "message": err.Error()})

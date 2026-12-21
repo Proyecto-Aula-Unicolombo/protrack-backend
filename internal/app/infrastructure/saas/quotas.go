@@ -3,9 +3,14 @@ package saas
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"protrack-backend/internal/middleware"
+	"strings"
+
+	"github.com/gofiber/fiber/v3"
 )
 
 var (
@@ -140,4 +145,59 @@ func (q *QuotaService) HasFeature(ctx context.Context, tenantID uint, feature st
 		return true
 	}
 	return val
+}
+
+// RequiredPlanForFeature returns the minimum SaaS plan that enables a given feature flag.
+func RequiredPlanForFeature(feature string) string {
+	switch feature {
+	case "custom_domain":
+		return "enterprise"
+	case "vrp_routing", "omnichannel", "audit_export":
+		return "growth"
+	default:
+		return "starter"
+	}
+}
+
+// RequireFeature returns a Fiber middleware blocking tenant users whose plan disables feature.
+// Platform superadmin always passes for operational/support access.
+func (q *QuotaService) RequireFeature(feature string) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		if middleware.IsSuperAdmin(c) {
+			return c.Next()
+		}
+		tid := middleware.GetTenantID(c)
+		if tid == 0 {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "missing_tenant"})
+		}
+		if !q.HasFeature(c.Context(), tid, feature) {
+			reqPlan := RequiredPlanForFeature(feature)
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"error":         "feature_disabled",
+				"feature":       feature,
+				"required_plan": reqPlan,
+				"message":       fmt.Sprintf("La función '%s' requiere el plan %s o superior.", feature, strings.ToUpper(reqPlan)),
+			})
+		}
+		return c.Next()
+	}
+}
+
+// EstimateBase64Bytes returns the decoded byte length for a raw/data-URI base64 media payload (0 for URLs).
+func EstimateBase64Bytes(raw string) int64 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") || strings.HasPrefix(trimmed, "/uploads/") {
+		return 0
+	}
+	payload := trimmed
+	if strings.HasPrefix(trimmed, "data:") {
+		parts := strings.SplitN(trimmed, ",", 2)
+		if len(parts) == 2 {
+			payload = parts[1]
+		}
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(payload); err == nil {
+		return int64(len(decoded))
+	}
+	return int64(len(payload) * 3 / 4)
 }

@@ -82,12 +82,15 @@ type OmnichannelConfig struct {
 }
 
 type PaymentsConfig struct {
-	WompiPublicKey  string
-	WompiPrivateKey string
-	WompiIntegrity  string
-	WompiEnv        string
-	StripeSecretKey string
-	WebhookSecret   string
+	WompiPublicKey      string
+	WompiPrivateKey     string
+	WompiIntegrity      string
+	WompiWebhookSecret  string
+	WompiBaseURL        string
+	WompiEnv            string
+	StripeSecretKey     string
+	StripeWebhookSecret string
+	WebhookSecret       string
 }
 
 func Load() *Config {
@@ -175,12 +178,15 @@ func Load() *Config {
 			ProximityThreshold: 1.0,
 		},
 		Payments: PaymentsConfig{
-			WompiPublicKey:  getEnv("WOMPI_PUBLIC_KEY", ""),
-			WompiPrivateKey: getEnv("WOMPI_PRIVATE_KEY", ""),
-			WompiIntegrity:  getEnv("WOMPI_INTEGRITY_SECRET", ""),
-			WompiEnv:        getEnv("WOMPI_ENV", "sandbox"),
-			StripeSecretKey: getEnv("STRIPE_SECRET_KEY", ""),
-			WebhookSecret:   getEnv("PAYMENT_WEBHOOK_SECRET", "protrack-webhook-dev"),
+			WompiPublicKey:      getEnv("WOMPI_PUBLIC_KEY", ""),
+			WompiPrivateKey:     getEnv("WOMPI_PRIVATE_KEY", ""),
+			WompiIntegrity:      getEnv("WOMPI_INTEGRITY_SECRET", ""),
+			WompiWebhookSecret:  getEnv("WOMPI_WEBHOOK_SECRET", getEnv("PAYMENT_WEBHOOK_SECRET", "protrack-webhook-dev")),
+			WompiBaseURL:        strings.TrimRight(getEnv("WOMPI_BASE_URL", "https://checkout.wompi.co/p/"), "/"),
+			WompiEnv:            getEnv("WOMPI_ENV", "sandbox"),
+			StripeSecretKey:     getEnv("STRIPE_SECRET_KEY", ""),
+			StripeWebhookSecret: getEnv("STRIPE_WEBHOOK_SECRET", getEnv("PAYMENT_WEBHOOK_SECRET", "protrack-webhook-dev")),
+			WebhookSecret:       getEnv("PAYMENT_WEBHOOK_SECRET", "protrack-webhook-dev"),
 		},
 	}
 }

@@ -383,13 +383,29 @@ func (h *B2BPlatformHandler) GenerateInvoice(ctx fiber.Ctx) error {
 	invNumber := fmt.Sprintf("%s-INV-%d-%d", prefix, req.SenderID, time.Now().UTC().Unix())
 
 	checkoutURL := fmt.Sprintf("%s/b2b/facturas?pay=%s", h.cfg.PublicBaseURL, invNumber)
-	if h.cfg.Payments.WompiPublicKey != "" && currency == "COP" {
+	wompiPub := h.cfg.Payments.WompiPublicKey
+	wompiInt := h.cfg.Payments.WompiIntegrity
+	if creds, ok, _ := saas.LoadProviderConfig(ctx.Context(), h.db, h.cfg.JWTSecret, tenantID, "wompi"); ok {
+		if pk := creds.ConfigString("public_key"); pk != "" {
+			wompiPub = pk
+		}
+		if ik := creds.SecretString("integrity_secret"); ik != "" {
+			wompiInt = ik
+		} else if ik := creds.SecretString("api_key"); ik != "" {
+			wompiInt = ik
+		}
+	}
+	if wompiPub != "" && currency == "COP" {
 		amountCents := int64(totalAmount * 100)
-		sigRaw := fmt.Sprintf("%s%dCOP%s", invNumber, amountCents, h.cfg.Payments.WompiIntegrity)
+		sigRaw := fmt.Sprintf("%s%dCOP%s", invNumber, amountCents, wompiInt)
 		sigHash := sha256.Sum256([]byte(sigRaw))
+		base := h.cfg.Payments.WompiBaseURL
+		if base == "" {
+			base = "https://checkout.wompi.co/p"
+		}
 		checkoutURL = fmt.Sprintf(
-			"https://checkout.wompi.co/p/?public-key=%s&currency=COP&amount-in-cents=%d&reference=%s&signature:integrity=%s",
-			h.cfg.Payments.WompiPublicKey, amountCents, invNumber, hex.EncodeToString(sigHash[:]),
+			"%s/?public-key=%s&currency=COP&amount-in-cents=%d&reference=%s&signature:integrity=%s",
+			strings.TrimRight(base, "/"), wompiPub, amountCents, invNumber, hex.EncodeToString(sigHash[:]),
 		)
 	}
 
@@ -485,11 +501,24 @@ func (h *B2BPlatformHandler) SendNotification(ctx fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_input", "message": "channel, recipient y body son obligatorios"})
 	}
 
+	channel := strings.ToLower(strings.TrimSpace(req.Channel))
+	tenantID := middleware.GetTenantID(ctx)
+	quotaSvc := saas.NewQuotaService(h.db)
+	// Transactional email is always allowed; WhatsApp/SMS/Push require omnichannel feature flag
+	if channel != "email" && !middleware.IsSuperAdmin(ctx) && !quotaSvc.HasFeature(ctx.Context(), tenantID, "omnichannel") {
+		return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error":         "feature_disabled",
+			"feature":       "omnichannel",
+			"required_plan": "growth",
+			"message":       "Las notificaciones WhatsApp, SMS y Push requieren el plan GROWTH o superior.",
+		})
+	}
+
 	status := "sent"
 	providerMsgID := ""
 	errMsg := ""
 
-	switch strings.ToLower(req.Channel) {
+	switch channel {
 	case "email":
 		if h.emailSender != nil {
 			safeBody := html.EscapeString(req.Body)
@@ -499,16 +528,34 @@ func (h *B2BPlatformHandler) SendNotification(ctx fiber.Ctx) error {
 			}
 		}
 	case "whatsapp":
-		if h.cfg.Omnichannel.WhatsAppToken != "" && h.cfg.Omnichannel.WhatsAppPhoneID != "" {
+		waURL := h.cfg.Omnichannel.WhatsAppAPIURL
+		waToken := h.cfg.Omnichannel.WhatsAppToken
+		waPhoneID := h.cfg.Omnichannel.WhatsAppPhoneID
+		if creds, ok, _ := saas.LoadProviderConfig(ctx.Context(), h.db, h.cfg.JWTSecret, tenantID, "whatsapp"); ok {
+			if u := creds.ConfigString("api_url"); u != "" {
+				waURL = strings.TrimRight(u, "/")
+			}
+			if pid := creds.ConfigString("phone_id"); pid != "" {
+				waPhoneID = pid
+			} else if pid := creds.ConfigString("host"); pid != "" {
+				waPhoneID = pid
+			}
+			if tok := creds.SecretString("token"); tok != "" {
+				waToken = tok
+			} else if tok := creds.SecretString("api_key"); tok != "" {
+				waToken = tok
+			}
+		}
+		if waToken != "" && waPhoneID != "" {
 			payload, _ := json.Marshal(map[string]interface{}{
 				"messaging_product": "whatsapp",
 				"to":                req.Recipient,
 				"type":              "text",
 				"text":              map[string]string{"body": req.Body},
 			})
-			u := fmt.Sprintf("%s/%s/messages", h.cfg.Omnichannel.WhatsAppAPIURL, h.cfg.Omnichannel.WhatsAppPhoneID)
+			u := fmt.Sprintf("%s/%s/messages", waURL, waPhoneID)
 			httpReq, _ := http.NewRequest(http.MethodPost, u, bytes.NewReader(payload))
-			httpReq.Header.Set("Authorization", "Bearer "+h.cfg.Omnichannel.WhatsAppToken)
+			httpReq.Header.Set("Authorization", "Bearer "+waToken)
 			httpReq.Header.Set("Content-Type", "application/json")
 			if resp, err := h.httpClient.Do(httpReq); err != nil || resp.StatusCode >= 300 {
 				status = "failed"
@@ -527,11 +574,27 @@ func (h *B2BPlatformHandler) SendNotification(ctx fiber.Ctx) error {
 			providerMsgID = "simulated-wa-config-missing"
 		}
 	case "sms":
-		if h.cfg.Omnichannel.TwilioAccountSID != "" && h.cfg.Omnichannel.TwilioAuthToken != "" {
-			form := fmt.Sprintf("To=%s&From=%s&Body=%s", req.Recipient, h.cfg.Omnichannel.TwilioFromPhone, req.Body)
-			u := fmt.Sprintf("https://api.twilio.com/2010-04-01/Accounts/%s/Messages.json", h.cfg.Omnichannel.TwilioAccountSID)
+		sid := h.cfg.Omnichannel.TwilioAccountSID
+		tok := h.cfg.Omnichannel.TwilioAuthToken
+		from := h.cfg.Omnichannel.TwilioFromPhone
+		if creds, ok, _ := saas.LoadProviderConfig(ctx.Context(), h.db, h.cfg.JWTSecret, tenantID, "twilio"); ok {
+			if v := creds.ConfigString("account_sid"); v != "" {
+				sid = v
+			}
+			if v := creds.ConfigString("from"); v != "" {
+				from = v
+			}
+			if v := creds.SecretString("auth_token"); v != "" {
+				tok = v
+			} else if v := creds.SecretString("api_key"); v != "" {
+				tok = v
+			}
+		}
+		if sid != "" && tok != "" {
+			form := fmt.Sprintf("To=%s&From=%s&Body=%s", req.Recipient, from, req.Body)
+			u := fmt.Sprintf("https://api.twilio.com/2010-04-01/Accounts/%s/Messages.json", sid)
 			httpReq, _ := http.NewRequest(http.MethodPost, u, strings.NewReader(form))
-			httpReq.SetBasicAuth(h.cfg.Omnichannel.TwilioAccountSID, h.cfg.Omnichannel.TwilioAuthToken)
+			httpReq.SetBasicAuth(sid, tok)
 			httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			if resp, err := h.httpClient.Do(httpReq); err != nil || resp.StatusCode >= 300 {
 				status = "failed"
@@ -550,7 +613,15 @@ func (h *B2BPlatformHandler) SendNotification(ctx fiber.Ctx) error {
 			providerMsgID = "simulated-sms-config-missing"
 		}
 	case "push":
-		if h.cfg.Omnichannel.FCMServerKey != "" {
+		fcmKey := h.cfg.Omnichannel.FCMServerKey
+		if creds, ok, _ := saas.LoadProviderConfig(ctx.Context(), h.db, h.cfg.JWTSecret, tenantID, "fcm"); ok {
+			if v := creds.SecretString("server_key"); v != "" {
+				fcmKey = v
+			} else if v := creds.SecretString("api_key"); v != "" {
+				fcmKey = v
+			}
+		}
+		if fcmKey != "" {
 			payload, _ := json.Marshal(map[string]interface{}{
 				"to": req.Recipient,
 				"notification": map[string]string{
@@ -559,7 +630,7 @@ func (h *B2BPlatformHandler) SendNotification(ctx fiber.Ctx) error {
 				},
 			})
 			httpReq, _ := http.NewRequest(http.MethodPost, "https://fcm.googleapis.com/fcm/send", bytes.NewReader(payload))
-			httpReq.Header.Set("Authorization", "key="+h.cfg.Omnichannel.FCMServerKey)
+			httpReq.Header.Set("Authorization", "key="+fcmKey)
 			httpReq.Header.Set("Content-Type", "application/json")
 			if resp, err := h.httpClient.Do(httpReq); err != nil || resp.StatusCode >= 300 {
 				status = "failed"
@@ -744,8 +815,12 @@ func (h *B2BPlatformHandler) ReceiveEcommerceWebhook(ctx fiber.Ctx) error {
 		return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "tenant_suspended"})
 	}
 
-	// Enforce monthly package quota before ingesting webhook order
-	if err := saas.NewQuotaService(h.db).CheckPackageQuota(ctx.Context(), tenantID, 1); err != nil {
+	// Enforce ecommerce feature flag and monthly package quota before ingesting webhook order
+	quotaSvc := saas.NewQuotaService(h.db)
+	if !quotaSvc.HasFeature(ctx.Context(), tenantID, "ecommerce") {
+		return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "feature_disabled", "feature": "ecommerce"})
+	}
+	if err := quotaSvc.CheckPackageQuota(ctx.Context(), tenantID, 1); err != nil {
 		return ctx.Status(fiber.StatusPaymentRequired).JSON(fiber.Map{"error": "quota_exceeded", "message": err.Error()})
 	}
 
