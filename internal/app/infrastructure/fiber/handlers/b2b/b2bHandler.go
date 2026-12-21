@@ -9,11 +9,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"path/filepath"
 	"protrack-backend/internal/app/infrastructure/adapters/output/smtp"
 	"protrack-backend/internal/app/infrastructure/config"
+	"protrack-backend/internal/app/infrastructure/saas"
 	"protrack-backend/internal/app/infrastructure/storage"
 	"protrack-backend/internal/externalServices/services"
 	"protrack-backend/internal/middleware"
@@ -73,10 +75,19 @@ func (h *B2BPlatformHandler) UploadFile(ctx fiber.Ctx) error {
 	if err != nil || len(data) > 15*1024*1024 {
 		return ctx.Status(fiber.StatusRequestEntityTooLarge).JSON(fiber.Map{"error": "file_too_large", "message": "El archivo excede 15 MB"})
 	}
-	obj, err := h.storageSvc.SaveBytes(data, folder, filepath.Ext(fileHeader.Filename), fileHeader.Header.Get("Content-Type"))
+	tenantID, err := middleware.WriteTenantID(ctx)
+	if err != nil {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "missing_tenant", "message": "Contexto de empresa inválido"})
+	}
+	quotaSvc := saas.NewQuotaService(h.db)
+	if err := quotaSvc.CheckStorageQuota(ctx.Context(), tenantID, int64(len(data))); err != nil {
+		return ctx.Status(fiber.StatusPaymentRequired).JSON(fiber.Map{"error": "storage_quota_exceeded", "message": err.Error()})
+	}
+	obj, err := h.storageSvc.SaveBytesForTenant(tenantID, data, folder, filepath.Ext(fileHeader.Filename), fileHeader.Header.Get("Content-Type"))
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "upload_failed", "message": err.Error()})
 	}
+	quotaSvc.RecordStorageUsage(ctx.Context(), tenantID, int64(obj.SizeBytes))
 	obj.URL = h.storageSvc.SignURL(obj.URL)
 	return ctx.Status(fiber.StatusCreated).JSON(fiber.Map{"data": obj})
 }
@@ -87,7 +98,8 @@ func (h *B2BPlatformHandler) UploadFile(ctx fiber.Ctx) error {
 
 func (h *B2BPlatformHandler) ListSenders(ctx fiber.Ctx) error {
 	params := utils.GetPaginationParams(ctx)
-	list, total, err := h.apiKeyService.ListSenders(middleware.GetTenantID(ctx), ctx.Query("search"), params.Limit, params.Offset)
+	tid, isGlobal := middleware.FilterTenantID(ctx)
+	list, total, err := h.apiKeyService.ListSenders(tid, isGlobal, ctx.Query("search"), params.Limit, params.Offset)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "list_senders_failed"})
 	}
@@ -111,21 +123,29 @@ func (h *B2BPlatformHandler) CreateSender(ctx fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_input", "message": "name, document y email son obligatorios"})
 	}
 
-	tenantID := middleware.GetTenantID(ctx)
+	tenantID, err := middleware.WriteTenantID(ctx)
+	if err != nil {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "missing_tenant", "message": "Contexto de empresa inválido"})
+	}
 	var userID *uint
 	if req.PortalPassword != "" && len(req.PortalPassword) >= 8 {
 		hash, err := utils.HashPassword(req.PortalPassword)
-		if err == nil {
-			var uid uint
-			err = h.db.QueryRow(`
-				INSERT INTO users (tenant_id, name, lastname, email, password, role)
-				VALUES ($1, $2, 'Portal B2B', $3, $4, 'sender')
-				RETURNING id
-			`, tenantID, req.Name, req.Email, hash).Scan(&uid)
-			if err == nil {
-				userID = &uid
-			}
+		if err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "hash_error"})
 		}
+		var uid uint
+		err = h.db.QueryRow(`
+			INSERT INTO users (tenant_id, name, lastname, email, password, role)
+			VALUES ($1, $2, 'Portal B2B', $3, $4, 'sender')
+			RETURNING id
+		`, tenantID, req.Name, req.Email, hash).Scan(&uid)
+		if err != nil {
+			return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{
+				"error":   "portal_user_exists",
+				"message": "No se pudo crear el usuario del portal B2B (correo duplicado)",
+			})
+		}
+		userID = &uid
 	}
 
 	sender, plainKey, err := h.apiKeyService.CreateSenderWithTenant(tenantID, req.Name, req.Document, req.Address, req.PhoneNumber, req.Email, userID, req.PlanTier)
@@ -151,7 +171,8 @@ func (h *B2BPlatformHandler) RotateSenderKey(ctx fiber.Ctx) error {
 	if err != nil || senderID == 0 {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_id"})
 	}
-	plainKey, prefix, err := h.apiKeyService.RotateAPIKey(uint(senderID), middleware.GetTenantID(ctx))
+	tid, isGlobal := middleware.FilterTenantID(ctx)
+	plainKey, prefix, err := h.apiKeyService.RotateAPIKey(uint(senderID), tid, isGlobal)
 	if err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "sender_not_found"})
 	}
@@ -173,7 +194,8 @@ func (h *B2BPlatformHandler) ToggleSenderStatus(ctx fiber.Ctx) error {
 	if err := ctx.Bind().Body(&req); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_request"})
 	}
-	if err := h.apiKeyService.SetSenderActive(uint(senderID), middleware.GetTenantID(ctx), req.IsActive); err != nil {
+	tid, isGlobal := middleware.FilterTenantID(ctx)
+	if err := h.apiKeyService.SetSenderActive(uint(senderID), tid, isGlobal, req.IsActive); err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "sender_not_found"})
 	}
 	return ctx.JSON(fiber.Map{"message": "Estado de remitente actualizado", "is_active": req.IsActive})
@@ -193,7 +215,7 @@ func (h *B2BPlatformHandler) B2BPortalRotateOwnKey(ctx fiber.Ctx) error {
 	if err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "sender_profile_not_found"})
 	}
-	plainKey, prefix, err := h.apiKeyService.RotateAPIKey(sender.ID, sender.TenantID)
+	plainKey, prefix, err := h.apiKeyService.RotateAPIKey(sender.ID, sender.TenantID, false)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "rotate_failed"})
 	}
@@ -211,6 +233,7 @@ func (h *B2BPlatformHandler) B2BPortalAnalytics(ctx fiber.Ctx) error {
 		return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "sender_required"})
 	}
 
+	tid, isGlobal := middleware.FilterTenantID(ctx)
 	var total, delivered, inTransit, pending, incident int64
 	var totalBilled, totalPaid float64
 	_ = h.db.QueryRowContext(ctx.Context(), `
@@ -224,8 +247,10 @@ func (h *B2BPlatformHandler) B2BPortalAnalytics(ctx fiber.Ctx) error {
 			COALESCE(SUM(CASE WHEN c.is_paid THEN c.cost_sending ELSE 0 END), 0)
 		FROM packages p
 		JOIN comercialinformations c ON c.id = p.idcomercialinformation
-		WHERE p.idsender = $1 AND p.status <> 'cancelado'
-	`, senderID).Scan(&total, &delivered, &inTransit, &pending, &incident, &totalBilled, &totalPaid)
+		WHERE p.idsender = $1
+		  AND ($2::boolean = true OR p.tenant_id = $3)
+		  AND p.status <> 'cancelado'
+	`, senderID, isGlobal, tid).Scan(&total, &delivered, &inTransit, &pending, &incident, &totalBilled, &totalPaid)
 
 	slaPct := 100.0
 	if total > 0 {
@@ -252,7 +277,7 @@ func (h *B2BPlatformHandler) B2BPortalAnalytics(ctx fiber.Ctx) error {
 // ═══════════════════════════════════════════════════════════════════════════
 
 func (h *B2BPlatformHandler) ListInvoices(ctx fiber.Ctx) error {
-	tenantID := middleware.GetTenantID(ctx)
+	tenantID, isGlobal := middleware.FilterTenantID(ctx)
 	senderID := middleware.GetSenderID(ctx)
 	if middleware.GetUserRole(ctx) != "sender" {
 		if sStr := ctx.Query("sender_id"); sStr != "" {
@@ -265,14 +290,14 @@ func (h *B2BPlatformHandler) ListInvoices(ctx fiber.Ctx) error {
 	}
 
 	rows, err := h.db.QueryContext(ctx.Context(), `
-		SELECT i.id, i.sender_id, s.name, i.invoice_number, i.period_start, i.period_end,
+		SELECT i.id, i.tenant_id, i.sender_id, s.name, i.invoice_number, i.period_start, i.period_end,
 		       i.total_packages, i.subtotal, i.tax, i.total_amount, i.currency, i.status,
 		       COALESCE(i.checkout_url, ''), i.paid_at, i.created_at
 		FROM invoices i
 		JOIN senders s ON s.id = i.sender_id
-		WHERE i.tenant_id = $1 AND ($2 = 0 OR i.sender_id = $2)
+		WHERE ($1::boolean = true OR i.tenant_id = $2) AND ($3 = 0 OR i.sender_id = $3)
 		ORDER BY i.created_at DESC
-	`, tenantID, senderID)
+	`, isGlobal, tenantID, senderID)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "list_invoices_failed"})
 	}
@@ -280,14 +305,15 @@ func (h *B2BPlatformHandler) ListInvoices(ctx fiber.Ctx) error {
 
 	list := make([]fiber.Map, 0)
 	for rows.Next() {
-		var id, sid, pkgs int
+		var id, tid, sid, pkgs int
 		var sname, invNum, curr, st, url string
 		var sub, tax, tot float64
 		var pStart, pEnd, createdAt time.Time
 		var paidAt sql.NullTime
-		if rows.Scan(&id, &sid, &sname, &invNum, &pStart, &pEnd, &pkgs, &sub, &tax, &tot, &curr, &st, &url, &paidAt, &createdAt) == nil {
+		if rows.Scan(&id, &tid, &sid, &sname, &invNum, &pStart, &pEnd, &pkgs, &sub, &tax, &tot, &curr, &st, &url, &paidAt, &createdAt) == nil {
 			item := fiber.Map{
 				"id":             id,
+				"tenant_id":      tid,
 				"sender_id":      sid,
 				"sender_name":    sname,
 				"invoice_number": invNum,
@@ -323,10 +349,23 @@ func (h *B2BPlatformHandler) GenerateInvoice(ctx fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "sender_id_required"})
 	}
 
-	tenantID := middleware.GetTenantID(ctx)
+	tenantID, err := middleware.WriteTenantID(ctx)
+	if err != nil {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "missing_tenant"})
+	}
+
+	// Read regional tax rate & currency from tenant settings (no hardcoded 19% / COP)
+	taxRate := 0.19
+	currency := "COP"
+	prefix := "PTK"
+	_ = h.db.QueryRowContext(ctx.Context(), `
+		SELECT COALESCE(tax_rate, 0.19), COALESCE(currency, 'COP'), COALESCE(package_prefix, 'PTK')
+		FROM tenants WHERE id = $1
+	`, tenantID).Scan(&taxRate, &currency, &prefix)
+
 	var totalPkgs int
 	var subtotal float64
-	err := h.db.QueryRowContext(ctx.Context(), `
+	err = h.db.QueryRowContext(ctx.Context(), `
 		SELECT COUNT(*), COALESCE(SUM(c.cost_sending), 0)
 		FROM packages p
 		JOIN comercialinformations c ON c.id = p.idcomercialinformation
@@ -339,13 +378,12 @@ func (h *B2BPlatformHandler) GenerateInvoice(ctx fiber.Ctx) error {
 		})
 	}
 
-	tax := subtotal * 0.19 // IVA Colombia 19%
+	tax := subtotal * taxRate
 	totalAmount := subtotal + tax
-	invNumber := fmt.Sprintf("PTK-INV-%d-%d", req.SenderID, time.Now().UTC().Unix())
+	invNumber := fmt.Sprintf("%s-INV-%d-%d", prefix, req.SenderID, time.Now().UTC().Unix())
 
-	// Wompi checkout URL when configured, else internal checkout link
 	checkoutURL := fmt.Sprintf("%s/b2b/facturas?pay=%s", h.cfg.PublicBaseURL, invNumber)
-	if h.cfg.Payments.WompiPublicKey != "" {
+	if h.cfg.Payments.WompiPublicKey != "" && currency == "COP" {
 		amountCents := int64(totalAmount * 100)
 		sigRaw := fmt.Sprintf("%s%dCOP%s", invNumber, amountCents, h.cfg.Payments.WompiIntegrity)
 		sigHash := sha256.Sum256([]byte(sigRaw))
@@ -358,9 +396,9 @@ func (h *B2BPlatformHandler) GenerateInvoice(ctx fiber.Ctx) error {
 	var invID uint
 	err = h.db.QueryRowContext(ctx.Context(), `
 		INSERT INTO invoices (tenant_id, sender_id, invoice_number, period_start, period_end, total_packages, subtotal, tax, total_amount, currency, status, checkout_url)
-		VALUES ($1, $2, $3, CURRENT_TIMESTAMP - INTERVAL '30 days', CURRENT_TIMESTAMP, $4, $5, $6, $7, 'COP', 'issued', $8)
+		VALUES ($1, $2, $3, CURRENT_TIMESTAMP - INTERVAL '30 days', CURRENT_TIMESTAMP, $4, $5, $6, $7, $8, 'issued', $9)
 		RETURNING id
-	`, tenantID, req.SenderID, invNumber, totalPkgs, subtotal, tax, totalAmount, checkoutURL).Scan(&invID)
+	`, tenantID, req.SenderID, invNumber, totalPkgs, subtotal, tax, totalAmount, currency, checkoutURL).Scan(&invID)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "invoice_create_failed"})
 	}
@@ -399,28 +437,30 @@ func (h *B2BPlatformHandler) MarkInvoicePaid(ctx fiber.Ctx) error {
 	}
 	defer tx.Rollback()
 
-	var senderID uint
+	tid, isGlobal := middleware.FilterTenantID(ctx)
+	var senderID, invTenantID uint
+	var currency string
 	var amount float64
 	if err := tx.QueryRow(`
 		UPDATE invoices SET status = 'paid', paid_at = CURRENT_TIMESTAMP
-		WHERE id = $1 AND tenant_id = $2
-		RETURNING sender_id, total_amount
-	`, invID, middleware.GetTenantID(ctx)).Scan(&senderID, &amount); err != nil {
+		WHERE id = $1 AND ($2::boolean = true OR tenant_id = $3)
+		RETURNING sender_id, tenant_id, total_amount, currency
+	`, invID, isGlobal, tid).Scan(&senderID, &invTenantID, &amount, &currency); err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "invoice_not_found"})
 	}
 
-	// Mark sender's unpaid packages as paid
+	// Mark ONLY this tenant & sender's unpaid packages as paid
 	_, _ = tx.Exec(`
 		UPDATE comercialinformations c
 		SET is_paid = true, payment_gateway = $1, payment_reference = $2, paid_at = CURRENT_TIMESTAMP
 		FROM packages p
-		WHERE p.idcomercialinformation = c.id AND p.idsender = $3 AND c.is_paid = false
-	`, req.Gateway, req.ExternalRef, senderID)
+		WHERE p.idcomercialinformation = c.id AND p.idsender = $3 AND p.tenant_id = $4 AND c.is_paid = false
+	`, req.Gateway, req.ExternalRef, senderID, invTenantID)
 
 	_, _ = tx.Exec(`
 		INSERT INTO payment_transactions (tenant_id, invoice_id, gateway, external_ref, amount, currency, status)
-		VALUES ($1, $2, $3, $4, $5, 'COP', 'approved')
-	`, middleware.GetTenantID(ctx), invID, req.Gateway, req.ExternalRef, amount)
+		VALUES ($1, $2, $3, $4, $5, $6, 'approved')
+	`, invTenantID, invID, req.Gateway, req.ExternalRef, amount, currency)
 
 	if err := tx.Commit(); err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "commit_failed"})
@@ -452,7 +492,8 @@ func (h *B2BPlatformHandler) SendNotification(ctx fiber.Ctx) error {
 	switch strings.ToLower(req.Channel) {
 	case "email":
 		if h.emailSender != nil {
-			if err := h.emailSender.SendRawHTML(req.Recipient, req.Subject, "<p>"+req.Body+"</p>"); err != nil {
+			safeBody := html.EscapeString(req.Body)
+			if err := h.emailSender.SendRawHTML(req.Recipient, req.Subject, "<p>"+safeBody+"</p>"); err != nil {
 				status = "failed"
 				errMsg = err.Error()
 			}
@@ -553,13 +594,14 @@ func (h *B2BPlatformHandler) SendNotification(ctx fiber.Ctx) error {
 }
 
 func (h *B2BPlatformHandler) ListNotifications(ctx fiber.Ctx) error {
+	tid, isGlobal := middleware.FilterTenantID(ctx)
 	rows, err := h.db.QueryContext(ctx.Context(), `
 		SELECT id, channel, recipient, COALESCE(subject, ''), COALESCE(body, ''), status, COALESCE(provider_message_id, ''), COALESCE(error_message, ''), created_at
 		FROM notification_logs
-		WHERE tenant_id = $1
+		WHERE ($1::boolean = true OR tenant_id = $2)
 		ORDER BY created_at DESC
 		LIMIT 100
-	`, middleware.GetTenantID(ctx))
+	`, isGlobal, tid)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "db_error"})
 	}
@@ -592,13 +634,14 @@ func (h *B2BPlatformHandler) ListNotifications(ctx fiber.Ctx) error {
 // ═══════════════════════════════════════════════════════════════════════════
 
 func (h *B2BPlatformHandler) ListEcommerceIntegrations(ctx fiber.Ctx) error {
+	tid, isGlobal := middleware.FilterTenantID(ctx)
 	rows, err := h.db.QueryContext(ctx.Context(), `
 		SELECT e.id, e.sender_id, s.name, e.platform, e.store_url, e.is_active, e.created_at
 		FROM ecommerce_integrations e
 		JOIN senders s ON s.id = e.sender_id
-		WHERE e.tenant_id = $1
+		WHERE ($1::boolean = true OR e.tenant_id = $2)
 		ORDER BY e.created_at DESC
-	`, middleware.GetTenantID(ctx))
+	`, isGlobal, tid)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "db_error"})
 	}
@@ -640,6 +683,17 @@ func (h *B2BPlatformHandler) CreateEcommerceIntegration(ctx fiber.Ctx) error {
 	if plat != "shopify" && plat != "woocommerce" && plat != "vtex" {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_platform", "message": "Plataforma debe ser shopify, woocommerce o vtex"})
 	}
+	if _, err := middleware.WriteTenantID(ctx); err != nil {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "missing_tenant"})
+	}
+	// Verify sender belongs to this tenant (prevents cross-tenant hijack!)
+	var senderTenant uint
+	if err := h.db.QueryRowContext(ctx.Context(), `SELECT tenant_id FROM senders WHERE id = $1`, req.SenderID).Scan(&senderTenant); err != nil {
+		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "sender_not_found"})
+	}
+	if !middleware.GetScope(ctx).CanAccessTenant(senderTenant) {
+		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "sender_not_found"})
+	}
 	if req.WebhookSecret == "" {
 		req.WebhookSecret = fmt.Sprintf("whsec_%d", time.Now().UnixNano())
 	}
@@ -649,7 +703,7 @@ func (h *B2BPlatformHandler) CreateEcommerceIntegration(ctx fiber.Ctx) error {
 		INSERT INTO ecommerce_integrations (tenant_id, sender_id, platform, store_url, webhook_secret)
 		VALUES ($1, $2, $3, $4, $5)
 		RETURNING id
-	`, middleware.GetTenantID(ctx), req.SenderID, plat, req.StoreURL, req.WebhookSecret).Scan(&id)
+	`, senderTenant, req.SenderID, plat, req.StoreURL, req.WebhookSecret).Scan(&id)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "create_integration_failed"})
 	}
@@ -672,20 +726,30 @@ func (h *B2BPlatformHandler) ReceiveEcommerceWebhook(ctx fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_sender"})
 	}
 
-	var secret, senderAddr string
+	var secret, senderAddr, pkgPrefix string
 	var tenantID uint
+	var tenantActive bool
 	err = h.db.QueryRowContext(ctx.Context(), `
-		SELECT e.webhook_secret, s.address, COALESCE(s.tenant_id, 1)
+		SELECT e.webhook_secret, s.address, s.tenant_id, COALESCE(t.is_active, false), COALESCE(t.package_prefix, 'PTK')
 		FROM ecommerce_integrations e
 		JOIN senders s ON s.id = e.sender_id
+		JOIN tenants t ON t.id = s.tenant_id
 		WHERE e.sender_id = $1 AND e.platform = $2 AND e.is_active = true
 		LIMIT 1
-	`, senderID, platform).Scan(&secret, &senderAddr, &tenantID)
+	`, senderID, platform).Scan(&secret, &senderAddr, &tenantID, &tenantActive, &pkgPrefix)
 	if err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "integration_not_found"})
 	}
+	if !tenantActive {
+		return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "tenant_suspended"})
+	}
 
-	// Verify HMAC-SHA256 webhook signature when supplied
+	// Enforce monthly package quota before ingesting webhook order
+	if err := saas.NewQuotaService(h.db).CheckPackageQuota(ctx.Context(), tenantID, 1); err != nil {
+		return ctx.Status(fiber.StatusPaymentRequired).JSON(fiber.Map{"error": "quota_exceeded", "message": err.Error()})
+	}
+
+	// Mandatory HMAC-SHA256 webhook signature verification (prevents forged cross-tenant order injection)
 	rawBody := ctx.Body()
 	sig := ctx.Get("X-Shopify-Hmac-Sha256")
 	if sig == "" {
@@ -694,14 +758,18 @@ func (h *B2BPlatformHandler) ReceiveEcommerceWebhook(ctx fiber.Ctx) error {
 	if sig == "" {
 		sig = ctx.Get("X-ProTrack-Signature")
 	}
-	if sig != "" {
-		mac := hmac.New(sha256.New, []byte(secret))
-		mac.Write(rawBody)
-		expectedB64 := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-		expectedHex := hex.EncodeToString(mac.Sum(nil))
-		if !hmac.Equal([]byte(sig), []byte(expectedB64)) && !hmac.Equal([]byte(sig), []byte(expectedHex)) {
-			return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "invalid_webhook_signature"})
-		}
+	if strings.TrimSpace(sig) == "" {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+			"error":   "missing_webhook_signature",
+			"message": "Firma HMAC obligatoria (X-ProTrack-Signature / X-Shopify-Hmac-Sha256 / X-WC-Webhook-Signature)",
+		})
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(rawBody)
+	expectedB64 := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	expectedHex := hex.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(sig), []byte(expectedB64)) && !hmac.Equal([]byte(sig), []byte(expectedHex)) {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "invalid_webhook_signature"})
 	}
 
 	var payload struct {
@@ -746,7 +814,7 @@ func (h *B2BPlatformHandler) ReceiveEcommerceWebhook(ctx fiber.Ctx) error {
 	if extRef == "" {
 		extRef = payload.Name
 	}
-	numPkg := fmt.Sprintf("EC-%s-%d", strings.ToUpper(platform[:3]), time.Now().UTC().UnixNano()%10000000)
+	numPkg := fmt.Sprintf("%s-EC-%s-%d", pkgPrefix, strings.ToUpper(platform[:3]), time.Now().UTC().UnixNano()%10000000)
 
 	tx, err := h.db.Begin()
 	if err != nil {
@@ -760,7 +828,7 @@ func (h *B2BPlatformHandler) ReceiveEcommerceWebhook(ctx fiber.Ctx) error {
 	_ = tx.QueryRow(`
 		INSERT INTO receivers (tenant_id, name, lastname, phonenumber, email)
 		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name, phonenumber = EXCLUDED.phonenumber
+		ON CONFLICT (tenant_id, LOWER(email)) DO UPDATE SET name = EXCLUDED.name, phonenumber = EXCLUDED.phonenumber
 		RETURNING id
 	`, tenantID, payload.CustomerName, payload.CustomerLast, payload.CustomerPhone, payload.CustomerEmail).Scan(&recID)
 

@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"protrack-backend/internal/app/domain/entities"
 	"protrack-backend/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/tenantctx"
 	"protrack-backend/internal/utils"
 )
 
 type CreateUserInput struct {
+	TenantID    uint
 	Name        string
 	LastName    string
 	Email       string
@@ -63,7 +65,11 @@ func (us *CreateUserUseCase) Execute(ctx context.Context, input CreateUserInput)
 		}
 	}()
 
+	if input.TenantID == 0 {
+		return tenantctx.ErrMissingTenantContext
+	}
 	user := entities.User{
+		TenantID: input.TenantID,
 		Name:     input.Name,
 		LastName: input.LastName,
 		Email:    input.Email,
@@ -77,6 +83,7 @@ func (us *CreateUserUseCase) Execute(ctx context.Context, input CreateUserInput)
 
 	if input.Role == "driver" {
 		driver := entities.Driver{
+			TenantID:    input.TenantID,
 			UserID:      user.ID,
 			PhoneNumber: input.PhoneNumber,
 			LicenseNo:   input.NumLicence,

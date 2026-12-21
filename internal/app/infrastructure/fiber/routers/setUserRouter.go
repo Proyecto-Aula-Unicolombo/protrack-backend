@@ -30,10 +30,12 @@ func SetUserRouter(apiv1 fiber.Router, db *sql.DB, jwtService *auth.JWTService) 
 		listUsersUC,
 		listUsersPaginatedUC,
 		updateUserUC,
+		userRepo,
+		db,
 	)
 
-	// ALL user endpoints require JWT authentication (RN-04, RN-05)
-	protected := apiv1.Group("/users", middleware.JWTAuth(jwtService))
+	// ALL user endpoints require JWT authentication + DB active/tenant check (RN-04, RN-05)
+	protected := apiv1.Group("/users", middleware.JWTAuthWithDB(jwtService, db))
 	adminOnly := middleware.RequireRoles("admin", "coord")
 
 	protected.Post("/", adminOnly, handler.CreateUser)

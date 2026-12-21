@@ -10,11 +10,13 @@ import (
 	"protrack-backend/internal/app/domain/entities"
 	"protrack-backend/internal/app/domain/ports/repository"
 	"protrack-backend/internal/app/domain/states"
+	"protrack-backend/internal/app/domain/tenantctx"
 
 	"github.com/lib/pq"
 )
 
 type CreateOrderInput struct {
+	TenantID    uint
 	Observation *string
 	DriverID    *uint
 	VehicleID   *uint
@@ -98,10 +100,24 @@ func (uc *CreateOrderUseCase) Execute(ctx context.Context, input CreateOrderInpu
 		}
 	}()
 
-	// RN-21: Validar existencia y disponibilidad de conductor dentro de la transacción
+	orderTenantID := input.TenantID
+	if orderTenantID == 0 {
+		if scope, ok := tenantctx.FromContext(ctx); ok {
+			tid, err := scope.WriteTenantID()
+			if err != nil {
+				return nil, err
+			}
+			orderTenantID = tid
+		}
+	}
+	if orderTenantID == 0 {
+		return nil, tenantctx.ErrMissingTenantContext
+	}
+
+	// RN-21 + Multi-Tenant: Validar existencia, mismo tenant y disponibilidad de conductor
 	if input.DriverID != nil && *input.DriverID > 0 {
 		var isActive bool
-		if err := tx.QueryRowContext(ctx, `SELECT is_active FROM drivers WHERE id = $1 FOR UPDATE`, *input.DriverID).Scan(&isActive); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT is_active FROM drivers WHERE id = $1 AND tenant_id = $2 FOR UPDATE`, *input.DriverID, orderTenantID).Scan(&isActive); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, ErrDriverNotFound
 			}
@@ -111,7 +127,7 @@ func (uc *CreateOrderUseCase) Execute(ctx context.Context, input CreateOrderInpu
 			return nil, ErrDriverUnavailable
 		}
 		var busyCount int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM orders WHERE iddriver = $1 AND status IN ('asignada', 'en camino')`, *input.DriverID).Scan(&busyCount); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM orders WHERE iddriver = $1 AND tenant_id = $2 AND status IN ('asignada', 'en camino')`, *input.DriverID, orderTenantID).Scan(&busyCount); err != nil {
 			return nil, fmt.Errorf("check driver active orders: %w", err)
 		}
 		if busyCount > 0 {
@@ -119,10 +135,10 @@ func (uc *CreateOrderUseCase) Execute(ctx context.Context, input CreateOrderInpu
 		}
 	}
 
-	// RN-21: Validar existencia y disponibilidad de vehículo dentro de la transacción
+	// RN-21 + Multi-Tenant: Validar existencia, mismo tenant y disponibilidad de vehículo
 	if input.VehicleID != nil && *input.VehicleID > 0 {
 		var isActive bool
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(is_active, true) FROM vehicles WHERE id = $1 FOR UPDATE`, *input.VehicleID).Scan(&isActive); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(is_active, true) FROM vehicles WHERE id = $1 AND tenant_id = $2 FOR UPDATE`, *input.VehicleID, orderTenantID).Scan(&isActive); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, ErrVehicleNotFound
 			}
@@ -132,7 +148,7 @@ func (uc *CreateOrderUseCase) Execute(ctx context.Context, input CreateOrderInpu
 			return nil, ErrVehicleUnavailable
 		}
 		var busyCount int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM orders WHERE idvehicle = $1 AND status IN ('asignada', 'en camino')`, *input.VehicleID).Scan(&busyCount); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM orders WHERE idvehicle = $1 AND tenant_id = $2 AND status IN ('asignada', 'en camino')`, *input.VehicleID, orderTenantID).Scan(&busyCount); err != nil {
 			return nil, fmt.Errorf("check vehicle active orders: %w", err)
 		}
 		if busyCount > 0 {
@@ -140,13 +156,13 @@ func (uc *CreateOrderUseCase) Execute(ctx context.Context, input CreateOrderInpu
 		}
 	}
 
-	// RN-17 & RN-18: Bloquear y validar que todos los paquetes estén en estado 'pendiente' y sin orden
+	// RN-17, RN-18 + Multi-Tenant: Bloquear y validar que todos los paquetes sean del mismo tenant y estén 'pendiente'
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, status, idorder
 		FROM packages
-		WHERE id = ANY($1)
+		WHERE id = ANY($1) AND tenant_id = $2
 		FOR UPDATE
-	`, pq.Array(uniquePkgIDs))
+	`, pq.Array(uniquePkgIDs), orderTenantID)
 	if err != nil {
 		return nil, fmt.Errorf("lock packages: %w", err)
 	}
@@ -180,6 +196,7 @@ func (uc *CreateOrderUseCase) Execute(ctx context.Context, input CreateOrderInpu
 	}
 
 	order := &entities.Order{
+		TenantID:    orderTenantID,
 		CreateAt:    now,
 		AssignedAt:  assignedAt,
 		Observation: input.Observation,
@@ -197,8 +214,8 @@ func (uc *CreateOrderUseCase) Execute(ctx context.Context, input CreateOrderInpu
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE packages
 		SET idorder = $1, status = 'asignado', updated_at = CURRENT_TIMESTAMP
-		WHERE id = ANY($2)
-	`, order.ID, pq.Array(uniquePkgIDs)); err != nil {
+		WHERE id = ANY($2) AND tenant_id = $3
+	`, order.ID, pq.Array(uniquePkgIDs), orderTenantID); err != nil {
 		return nil, fmt.Errorf("assign packages to order: %w", err)
 	}
 

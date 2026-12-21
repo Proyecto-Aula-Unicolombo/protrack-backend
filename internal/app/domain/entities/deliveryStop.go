@@ -8,6 +8,7 @@ import (
 
 type DeliveryStop struct {
 	ID           uint
+	TenantID     uint
 	StopLocation *geom.Point
 	TypeStop     string
 	Timestamp    time.Time

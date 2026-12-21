@@ -27,6 +27,8 @@ func SetVehicleRouter(apiv1 fiber.Router, db *sql.DB) {
 		listVehiclesUC,
 		updateVehicleUC,
 		listUnassignedVehiclesUC,
+		vehicleRepo,
+		db,
 	)
 
 	adminOnly := middleware.RequireRoles("admin", "coord")

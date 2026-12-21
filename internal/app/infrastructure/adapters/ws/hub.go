@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"database/sql"
 	"encoding/json"
 	"log"
 	"strings"
@@ -24,11 +25,16 @@ type Hub struct {
 	mu         sync.RWMutex
 	jwtService *auth.JWTService
 	origins    []string
+	db         *sql.DB
 }
 
-func NewHub(jwtService *auth.JWTService, allowedOrigins []string) *Hub {
+func NewHub(jwtService *auth.JWTService, allowedOrigins []string, db ...*sql.DB) *Hub {
 	if len(allowedOrigins) == 0 {
 		allowedOrigins = []string{"*"}
+	}
+	var conn *sql.DB
+	if len(db) > 0 {
+		conn = db[0]
 	}
 	return &Hub{
 		clients:    make(map[*Client]struct{}),
@@ -36,7 +42,56 @@ func NewHub(jwtService *auth.JWTService, allowedOrigins []string) *Hub {
 		unregister: make(chan *Client, 64),
 		jwtService: jwtService,
 		origins:    allowedOrigins,
+		db:         conn,
 	}
+}
+
+func (hub *Hub) isTokenAllowed(claims *auth.UserClaims) bool {
+	if claims == nil || claims.TenantID == 0 {
+		return false
+	}
+	// Reject refresh tokens on WebSocket upgrade/auth
+	if claims.TokenType == auth.TokenTypeRefresh {
+		return false
+	}
+	if hub.db != nil && claims.TokenType != auth.TokenTypeTracking && claims.UserID > 0 {
+		var uActive, tActive bool
+		var role string
+		err := hub.db.QueryRow(`
+			SELECT COALESCE(u.is_active, false), COALESCE(t.is_active, false), u.role
+			FROM users u JOIN tenants t ON t.id = u.tenant_id
+			WHERE u.id = $1
+		`, claims.UserID).Scan(&uActive, &tActive, &role)
+		if err != nil || !uActive {
+			return false
+		}
+		if !tActive && !strings.EqualFold(role, "superadmin") {
+			return false
+		}
+	}
+	return true
+}
+
+func (hub *Hub) canClientSubscribeOrder(c *Client, orderID uint) bool {
+	if hub.db == nil || orderID == 0 {
+		// Without DB handle (tests), non-driver/non-client rely on tenant check in canReceiveOrder
+		return c.role != "driver"
+	}
+	var orderTenant uint
+	var orderDriver sql.NullInt64
+	if err := hub.db.QueryRow(`SELECT tenant_id, iddriver FROM orders WHERE id = $1`, orderID).Scan(&orderTenant, &orderDriver); err != nil {
+		return false
+	}
+	if c.role == "superadmin" {
+		return true
+	}
+	if c.tenantID == 0 || orderTenant != c.tenantID {
+		return false
+	}
+	if c.role == "driver" {
+		return c.driverID != nil && orderDriver.Valid && uint(orderDriver.Int64) == *c.driverID
+	}
+	return c.role == "admin" || c.role == "coord"
 }
 
 func (hub *Hub) HandleWebSocketConnection(ctx fiber.Ctx) error {
@@ -59,10 +114,10 @@ func (hub *Hub) HandleWebSocketConnection(ctx fiber.Ctx) error {
 	var preClaims *auth.UserClaims
 	if token != "" && hub.jwtService != nil {
 		claims, err := hub.jwtService.ValidateToken(token)
-		if err != nil {
+		if err != nil || !hub.isTokenAllowed(claims) {
 			return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 				"error":   "invalid_token",
-				"message": "Token WebSocket inválido o expirado",
+				"message": "Token WebSocket inválido, expirado o de empresa suspendida",
 			})
 		}
 		preClaims = claims
@@ -132,12 +187,9 @@ func (hub *Hub) enqueueOrDrop(client *Client, data []byte) {
 	}
 }
 
-// BroadcastToOrder sends a message to authenticated admins/coordinators of the same tenant
-// and to verified clients/drivers authorized to observe this specific orderID.
-func (hub *Hub) BroadcastToOrder(message interface{}, orderID uint) {
-	hub.BroadcastToOrderInTenant(message, orderID, 0)
-}
-
+// BroadcastToOrderInTenant sends a message strictly to authenticated superadmin
+// and to authorized admins/coordinators/drivers/clients inside tenantID.
+// Fails closed if tenantID == 0 (only superadmin receives).
 func (hub *Hub) BroadcastToOrderInTenant(message interface{}, orderID uint, tenantID uint) {
 	data, err := json.Marshal(message)
 	if err != nil {
@@ -159,7 +211,9 @@ func (hub *Hub) BroadcastToOrderInTenant(message interface{}, orderID uint, tena
 	}
 }
 
-func (hub *Hub) BroadcastToRole(message interface{}, role string) {
+// BroadcastToRoleInTenant sends a message strictly to clients of the specified role within tenantID.
+// If tenantID == 0, only superadmin receives.
+func (hub *Hub) BroadcastToRoleInTenant(message interface{}, role string, tenantID uint) {
 	data, err := json.Marshal(message)
 	if err != nil {
 		log.Println("marshal broadcast error:", err)
@@ -169,7 +223,7 @@ func (hub *Hub) BroadcastToRole(message interface{}, role string) {
 	hub.mu.RLock()
 	targets := make([]*Client, 0, len(hub.clients))
 	for client := range hub.clients {
-		if client.getRole() == role {
+		if client.canReceiveRoleInTenant(role, tenantID) {
 			targets = append(targets, client)
 		}
 	}
@@ -177,5 +231,28 @@ func (hub *Hub) BroadcastToRole(message interface{}, role string) {
 
 	for _, client := range targets {
 		hub.enqueueOrDrop(client, data)
+	}
+}
+
+// DisconnectTenant forcibly drops all connected WebSocket clients belonging to a suspended tenant.
+func (hub *Hub) DisconnectTenant(tenantID uint) {
+	if tenantID == 0 {
+		return
+	}
+	hub.mu.RLock()
+	var targets []*Client
+	for cl := range hub.clients {
+		cl.mu.RLock()
+		match := cl.tenantID == tenantID && cl.role != "superadmin"
+		cl.mu.RUnlock()
+		if match {
+			targets = append(targets, cl)
+		}
+	}
+	hub.mu.RUnlock()
+
+	for _, cl := range targets {
+		_ = cl.conn.Close()
+		hub.unregister <- cl
 	}
 }

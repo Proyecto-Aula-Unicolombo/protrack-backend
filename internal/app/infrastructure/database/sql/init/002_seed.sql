@@ -13,8 +13,9 @@ VALUES (1, 'ProTrack Colombia', 'protrack-colombia', 'enterprise')
 ON CONFLICT (id) DO NOTHING;
 
 -- Usuarios (password: Password123!)
+-- admin@protrack.co es superadmin (dueño de la plataforma SaaS, ve y administra todas las empresas).
 INSERT INTO users (id, tenant_id, name, lastname, email, password, role, is_active) VALUES
-(1, 1, 'Deiver', 'Vásquez', 'admin@protrack.co', '$2b$10$BmE3A0U3TIkqTtYqooqFAeRDS4UNvzg18HlzXO0NcRnF00dzuKFZm', 'admin', true),
+(1, 1, 'Deiver', 'Vásquez', 'admin@protrack.co', '$2b$10$BmE3A0U3TIkqTtYqooqFAeRDS4UNvzg18HlzXO0NcRnF00dzuKFZm', 'superadmin', true),
 (2, 1, 'Juan José', 'Barraza', 'coord@protrack.co', '$2b$10$BmE3A0U3TIkqTtYqooqFAeRDS4UNvzg18HlzXO0NcRnF00dzuKFZm', 'coord', true),
 (3, 1, 'Carlos', 'Martínez', 'carlos.martinez@protrack.co', '$2b$10$BmE3A0U3TIkqTtYqooqFAeRDS4UNvzg18HlzXO0NcRnF00dzuKFZm', 'driver', true),
 (4, 1, 'Andrés', 'Gómez', 'andres.gomez@protrack.co', '$2b$10$BmE3A0U3TIkqTtYqooqFAeRDS4UNvzg18HlzXO0NcRnF00dzuKFZm', 'driver', true),

@@ -22,9 +22,7 @@ func SetExternalRouter(external fiber.Router, db *sql.DB, apiKeyService *api_key
 
 	api := external.Group("/api/v1")
 	api.Use(middleware.APIKeyAuth(apiKeyService))
-	api.Use(middleware.RateLimit(120, time.Minute, func(c fiber.Ctx) string {
-		return "apikey:" + c.Get("X-API-Key")
-	}))
+	api.Use(middleware.TenantRateLimit(db, 120, time.Minute))
 
 	addressPackage := adapters.NewAddressPackageRepositoryPostgres(db)
 	comercialInformation := adapters.NewComercialInformationRepositoryPostgres(db)

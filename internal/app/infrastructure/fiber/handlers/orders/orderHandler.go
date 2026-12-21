@@ -85,7 +85,13 @@ func (h *OrderHandler) CreateOrder(ctx fiber.Ctx) error {
 		})
 	}
 
-	output, err := h.createUC.Execute(ctx.Context(), orders.CreateOrderInput{
+	tenantID, err := middleware.WriteTenantID(ctx)
+	if err != nil {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "missing_tenant", "message": "Contexto de empresa inválido"})
+	}
+
+	output, err := h.createUC.Execute(middleware.RequestContext(ctx), orders.CreateOrderInput{
+		TenantID:    tenantID,
 		Observation: req.Observation,
 		DriverID:    req.DriverID,
 		VehicleID:   req.VehicleID,
@@ -127,7 +133,7 @@ func (h *OrderHandler) ListOrders(ctx fiber.Ctx) error {
 		orderID = uint(parsedID)
 	}
 
-	ordersList, total, err := h.listUC.Execute(ctx.Context(), orders.ListOrdersInput{
+	ordersList, total, err := h.listUC.Execute(middleware.RequestContext(ctx), orders.ListOrdersInput{
 		Limit:       params.Limit,
 		Offset:      params.Offset,
 		TypeService: typeService,
@@ -153,7 +159,7 @@ func (h *OrderHandler) GetOrder(ctx fiber.Ctx) error {
 		})
 	}
 
-	order, err := h.getUC.Execute(ctx.Context(), uint(id))
+	order, err := h.getUC.Execute(middleware.RequestContext(ctx), uint(id))
 	if err != nil {
 		return h.handleError(ctx, err)
 	}
@@ -187,8 +193,13 @@ func (h *OrderHandler) UpdateOrder(ctx fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_request"})
 	}
 
+	tid, isGlobal := middleware.FilterTenantID(ctx)
 	var currentStatus string
-	if err := h.db.QueryRow(`SELECT status FROM orders WHERE id = $1`, id).Scan(&currentStatus); err != nil {
+	var orderTenantID uint
+	if err := h.db.QueryRow(`
+		SELECT status, tenant_id FROM orders
+		WHERE id = $1 AND ($2::boolean = true OR tenant_id = $3)
+	`, id, isGlobal, tid).Scan(&currentStatus, &orderTenantID); err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "order_not_found", "message": "Orden no encontrada"})
 	}
 	if states.IsOrderTerminal(currentStatus) {
@@ -214,8 +225,8 @@ func (h *OrderHandler) UpdateOrder(ctx fiber.Ctx) error {
 		UPDATE orders
 		SET typeservice = COALESCE($1, typeservice),
 		    observation = COALESCE($2, observation)
-		WHERE id = $3
-	`, normalizedService, req.Observation, id)
+		WHERE id = $3 AND tenant_id = $4
+	`, normalizedService, req.Observation, id, orderTenantID)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "update_failed"})
 	}
@@ -240,7 +251,7 @@ func (h *OrderHandler) AssignOrder(ctx fiber.Ctx) error {
 		})
 	}
 
-	if err := h.assignUC.Execute(ctx.Context(), orders.AssignOrderInput{
+	if err := h.assignUC.Execute(middleware.RequestContext(ctx), orders.AssignOrderInput{
 		OrderID:   uint(id),
 		DriverID:  req.DriverID,
 		VehicleID: req.VehicleID,
@@ -266,16 +277,24 @@ func (h *OrderHandler) UpdateStatus(ctx fiber.Ctx) error {
 		})
 	}
 
-	// RN-05: Conductores solo cambian estado de sus propias órdenes
-	if middleware.GetUserRole(ctx) == "driver" && h.db != nil {
-		did := middleware.GetDriverID(ctx)
+	// Tenant & driver ownership check
+	if h.db != nil {
+		tid, isGlobal := middleware.FilterTenantID(ctx)
 		var ownerDriver sql.NullInt64
-		_ = h.db.QueryRow(`SELECT iddriver FROM orders WHERE id = $1`, id).Scan(&ownerDriver)
-		if did == nil || !ownerDriver.Valid || uint(ownerDriver.Int64) != *did {
-			return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{
-				"error":   "forbidden",
-				"message": "Solo puedes actualizar el estado de tus propias órdenes",
-			})
+		if err := h.db.QueryRow(`
+			SELECT iddriver FROM orders
+			WHERE id = $1 AND ($2::boolean = true OR tenant_id = $3)
+		`, id, isGlobal, tid).Scan(&ownerDriver); err != nil {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "order_not_found", "message": "Orden no encontrada"})
+		}
+		if middleware.GetUserRole(ctx) == "driver" {
+			did := middleware.GetDriverID(ctx)
+			if did == nil || !ownerDriver.Valid || uint(ownerDriver.Int64) != *did {
+				return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{
+					"error":   "forbidden",
+					"message": "Solo puedes actualizar el estado de tus propias órdenes",
+				})
+			}
 		}
 	}
 
@@ -287,7 +306,7 @@ func (h *OrderHandler) UpdateStatus(ctx fiber.Ctx) error {
 		})
 	}
 
-	if err := h.updateStatusUC.Execute(ctx.Context(), orders.UpdateOrderStatusInput{
+	if err := h.updateStatusUC.Execute(middleware.RequestContext(ctx), orders.UpdateOrderStatusInput{
 		OrderID:     uint(id),
 		Status:      req.Status,
 		Observation: req.Observation,
@@ -313,7 +332,7 @@ func (h *OrderHandler) DeleteOrder(ctx fiber.Ctx) error {
 		})
 	}
 
-	if err := h.deleteUC.Execute(ctx.Context(), uint(id)); err != nil {
+	if err := h.deleteUC.Execute(middleware.RequestContext(ctx), uint(id)); err != nil {
 		if errors.Is(err, orders.ErrCannotDeleteOrder) {
 			return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{
 				"error":   "cannot_delete_order",
@@ -347,7 +366,7 @@ func (h *OrderHandler) ListOrdersByDriver(ctx fiber.Ctx) error {
 	}
 
 	params := utils.GetPaginationParams(ctx)
-	ordersList, total, err := h.listByDriverUC.Execute(ctx.Context(), orders.ListOrdersByDriverInput{
+	ordersList, total, err := h.listByDriverUC.Execute(middleware.RequestContext(ctx), orders.ListOrdersByDriverInput{
 		DriverID: uint(driverID),
 		Limit:    params.Limit,
 		Offset:   params.Offset,
@@ -377,7 +396,7 @@ func (h *OrderHandler) ListOrdersUnassigned(ctx fiber.Ctx) error {
 		id = parsed
 	}
 
-	ordersList, total, err := h.listUnassignedUC.Execute(ctx.Context(), orders.ListOrdersUnassignedInput{
+	ordersList, total, err := h.listUnassignedUC.Execute(middleware.RequestContext(ctx), orders.ListOrdersUnassignedInput{
 		Limit:  params.Limit,
 		Offset: params.Offset,
 		ID:     uint(id),
@@ -389,10 +408,11 @@ func (h *OrderHandler) ListOrdersUnassigned(ctx fiber.Ctx) error {
 		ordersList = []orders.ListOrdersUnassignedOutput{}
 	}
 
-	// True pending count when DB is available
+	// True pending count scoped to tenant (or global for superadmin)
 	if h.db != nil {
+		tid, isGlobal := middleware.FilterTenantID(ctx)
 		var realTotal int64
-		if err := h.db.QueryRow(`SELECT COUNT(*) FROM orders WHERE status = 'pendiente'`).Scan(&realTotal); err == nil {
+		if err := h.db.QueryRow(`SELECT COUNT(*) FROM orders WHERE status = 'pendiente' AND ($1::boolean = true OR tenant_id = $2)`, isGlobal, tid).Scan(&realTotal); err == nil {
 			total = realTotal
 		}
 	}

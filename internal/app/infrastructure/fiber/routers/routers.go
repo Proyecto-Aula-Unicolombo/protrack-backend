@@ -3,7 +3,9 @@ package routers
 import (
 	"database/sql"
 	"net/http"
+	"path/filepath"
 	"strings"
+	"time"
 
 	internalServices "protrack-backend/internal/app/domain/services"
 	"protrack-backend/internal/app/infrastructure/adapters/output/smtp"
@@ -13,6 +15,7 @@ import (
 	analyticsHandler "protrack-backend/internal/app/infrastructure/fiber/handlers/analytics"
 	b2bHandler "protrack-backend/internal/app/infrastructure/fiber/handlers/b2b"
 	routingHandler "protrack-backend/internal/app/infrastructure/fiber/handlers/routing"
+	saasHandler "protrack-backend/internal/app/infrastructure/fiber/handlers/saas"
 	"protrack-backend/internal/app/infrastructure/storage"
 	"protrack-backend/internal/externalServices/auth"
 	"protrack-backend/internal/externalServices/services"
@@ -41,7 +44,7 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 	// Security headers (OWASP)
 	app.Use(middleware.SecurityHeaders())
 
-	// Hardened CORS (explicit origins in production; includes X-API-Key & Idempotency-Key)
+	// Hardened CORS (explicit origins in production; includes X-Tenant-ID & X-Tenant-Slug)
 	allowedSet := make(map[string]struct{}, len(cfg.AllowedOrigins))
 	allowWildcard := false
 	for _, o := range cfg.AllowedOrigins {
@@ -73,6 +76,8 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 			"Authorization",
 			"X-API-Key",
 			"Idempotency-Key",
+			"X-Tenant-ID",
+			"X-Tenant-Slug",
 			"Upgrade",
 			"Connection",
 			"Sec-WebSocket-Key",
@@ -132,8 +137,8 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 		})
 	})
 
-	// Serve local uploads (when STORAGE_PROVIDER=local or fallback)
-	if deps.StorageSvc != nil {
+	// Serve local uploads unauthenticated only in development; in production use /api/v1/media/* or signed URLs
+	if deps.StorageSvc != nil && isDev {
 		app.Use("/uploads", static.New(deps.StorageSvc.LocalDir()))
 	}
 
@@ -142,31 +147,62 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 	apiKeyService := services.NewAPIKeyService(db)
 	auditSvc := audit.NewAuditService(db)
 
-	// Authenticated WebSocket Hub
+	// Authenticated, tenant-isolated WebSocket Hub (verifies active user/tenant & order ownership)
 	wsOrigins := cfg.AllowedOrigins
 	if isDev {
 		wsOrigins = []string{"*"}
 	}
-	hub := ws.NewHub(jwtService, wsOrigins)
+	hub := ws.NewHub(jwtService, wsOrigins, db)
 	go hub.Run()
 	app.Get("/api/v1/ws", hub.HandleWebSocketConnection)
 
-	// B2B Platform & E-Commerce Handler
+	// Platform Handlers
 	b2bH := b2bHandler.NewB2BPlatformHandler(db, apiKeyService, deps.StorageSvc, deps.EmailSender, cfg)
+	saasH := saasHandler.NewSaaSHandler(db, cfg, deps.EmailSender, hub)
 
-	// External B2B Gateway (X-API-Key + Rate Limit + Idempotency + E-commerce Webhooks)
+	// External B2B Gateway (X-API-Key + Per-Tenant Rate Limit + Tenant-Scoped Idempotency + HMAC Webhooks)
 	external := app.Group("/external")
 	SetExternalRouter(external, db, apiKeyService, deps.StorageSvc)
 	external.Post("/webhooks/ecommerce/:platform/:senderId", b2bH.ReceiveEcommerceWebhook)
+	external.Post("/webhooks/payments", saasH.PaymentWebhook)
 
-	// Public API v1 (Auth + Public B2C Tracking)
+	// Public API v1 (Auth + Public B2C Tracking + SaaS Onboarding / Plans / Branding / Password Reset)
 	apiv1 := app.Group("/api/v1")
 	SetAuthRouter(apiv1, db, jwtService)
 	SetPublicTrackingRouter(apiv1, db, jwtService, deps.StorageSvc)
 
-	// Protected Internal API v1 (JWT + RBAC)
+	pubAuthLimiter := middleware.RateLimit(20, time.Minute, func(c fiber.Ctx) string { return "pub-saas:" + c.IP() })
+	apiv1.Get("/public/plans", saasH.ListPublicPlans)
+	apiv1.Get("/public/branding/:slug", saasH.GetPublicBranding)
+	apiv1.Get("/public/branding", saasH.GetPublicBranding)
+	apiv1.Post("/onboarding/register", pubAuthLimiter, saasH.RegisterCompany)
+	apiv1.Post("/auth/forgot-password", pubAuthLimiter, saasH.ForgotPassword)
+	apiv1.Post("/auth/reset-password", pubAuthLimiter, saasH.ResetPassword)
+	apiv1.Post("/invitations/accept", pubAuthLimiter, saasH.AcceptInvitation)
+
+	// Protected Internal API v1 (JWT + DB active/tenant check + RBAC + RN-35 Auto Audit)
 	SetUserRouter(apiv1, db, jwtService)
-	protected := apiv1.Group("", middleware.JWTAuth(jwtService))
+	protected := apiv1.Group("", middleware.JWTAuthWithDB(jwtService, db))
+	protected.Use(auditSvc.Middleware())
+
+	// Tenant-isolated authenticated local media endpoint
+	if deps.StorageSvc != nil {
+		protected.Get("/media/*", func(c fiber.Ctx) error {
+			relPath := strings.TrimLeft(c.Params("*"), "/")
+			if strings.Contains(relPath, "..") {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_path"})
+			}
+			if fileTenant, ok := storage.ExtractTenantIDFromKey(relPath); ok {
+				if !middleware.GetScope(c).CanAccessTenant(fileTenant) {
+					return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "cross_tenant_denied"})
+				}
+			} else if !middleware.IsSuperAdmin(c) {
+				return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden"})
+			}
+			fullPath := filepath.Join(deps.StorageSvc.LocalDir(), filepath.FromSlash(relPath))
+			return c.SendFile(fullPath)
+		})
+	}
 
 	SetPackageRouter(protected, db, deps.StorageSvc)
 	SetTrackRouter(protected, db, hub)
@@ -224,8 +260,24 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 	ecomGroup.Get("/", b2bH.ListEcommerceIntegrations)
 	ecomGroup.Post("/", b2bH.CreateEcommerceIntegration)
 
-	// Multi-Tenant SaaS Administration (Horizon 4)
-	tenantsGroup := protected.Group("/tenants", middleware.RequireRoles("admin", "superadmin"))
-	tenantsGroup.Get("/", b2bH.ListTenants)
-	tenantsGroup.Post("/", b2bH.CreateTenant)
+	// Own Tenant Self-Service Settings, Encrypted Integrations, Invitations, Billing & Export (Tenant Admin)
+	tenantGroup := protected.Group("/tenant", middleware.RequireRoles("admin"))
+	tenantGroup.Get("/settings", saasH.GetOwnTenantSettings)
+	tenantGroup.Put("/settings", saasH.UpdateOwnTenantSettings)
+	tenantGroup.Get("/integrations", saasH.ListTenantIntegrations)
+	tenantGroup.Put("/integrations", saasH.UpsertTenantIntegration)
+	tenantGroup.Get("/invitations", saasH.ListInvitations)
+	tenantGroup.Post("/invitations", saasH.CreateInvitation)
+	tenantGroup.Get("/subscription", saasH.GetSubscription)
+	tenantGroup.Post("/subscription/change-plan", saasH.ChangePlan)
+	tenantGroup.Get("/export", saasH.ExportOwnTenantData)
+
+	// Multi-Tenant SaaS Platform Administration — STRICTLY SUPERADMIN ONLY!
+	tenantsGroup := protected.Group("/tenants", middleware.RequireSuperAdmin())
+	tenantsGroup.Get("/", saasH.ListTenants)
+	tenantsGroup.Get("/stats", saasH.GetPlatformStats)
+	tenantsGroup.Post("/", saasH.CreateTenant)
+	tenantsGroup.Patch("/:id", saasH.UpdateTenant)
+	tenantsGroup.Patch("/:id/status", saasH.ToggleTenantStatus)
+	tenantsGroup.Get("/:id/export", saasH.ExportTenantData)
 }

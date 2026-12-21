@@ -7,6 +7,7 @@ import (
 	"protrack-backend/internal/app/domain/entities"
 	"protrack-backend/internal/app/domain/ports/repository"
 	services "protrack-backend/internal/app/domain/services/package"
+	"protrack-backend/internal/app/domain/tenantctx"
 )
 
 type CreatePackageInput struct {
@@ -23,6 +24,7 @@ type CreatePackageInput struct {
 	Receiver             *related.ReceiverInput
 	SenderID             uint
 	SenderDocument       string
+	TenantID             uint
 }
 
 type CreatePackageOutput struct {
@@ -81,7 +83,20 @@ func (uc *CreatePackageUseCase) Execute(ctx context.Context, input CreatePackage
 		}
 	}()
 
-	// Crear o verificar relacionadas dentro de la tx
+	// Crear o verificar relacionadas dentro de la tx (fail-closed tenant_id)
+	tenantID := input.TenantID
+	if tenantID == 0 {
+		if scope, ok := tenantctx.FromContext(ctx); ok {
+			tid, err := scope.WriteTenantID()
+			if err != nil {
+				return nil, err
+			}
+			tenantID = tid
+		}
+	}
+	if tenantID == 0 {
+		return nil, tenantctx.ErrMissingTenantContext
+	}
 	addr, cominfo, sender, receiver, err := CreateOrFetchRelatedEntitiesFromDTOs(
 		ctx,
 		tx,
@@ -96,6 +111,7 @@ func (uc *CreatePackageUseCase) Execute(ctx context.Context, input CreatePackage
 	}
 	//  Preparar entidad Package y persistir
 	pkg := &entities.Package{
+		TenantID:               tenantID,
 		NumPackage:             input.NumPackage,
 		Status:                 "pendiente",
 		DescriptionContent:     input.DescriptionContent,
@@ -173,7 +189,17 @@ func (uc *CreatePackageUseCase) ExecuteBulk(ctx context.Context, inputs []Create
 		}
 
 		// Preparar entidad Package
+		tID := input.TenantID
+		if tID == 0 {
+			if scope, ok := tenantctx.FromContext(ctx); ok {
+				tID, _ = scope.WriteTenantID()
+			}
+		}
+		if tID == 0 {
+			return nil, tenantctx.ErrMissingTenantContext
+		}
 		pkg := &entities.Package{
+			TenantID:               tID,
 			NumPackage:             input.NumPackage,
 			Status:                 "pendiente",
 			DescriptionContent:     input.DescriptionContent,

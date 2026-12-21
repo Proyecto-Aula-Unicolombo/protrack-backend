@@ -41,9 +41,13 @@ func (s *JWTService) GenerateToken(userID uint, email, role string, driverID *ui
 	return s.GenerateTokenWithContext(userID, 1, email, role, driverID, nil)
 }
 
+var (
+	ErrMissingTenantID = errors.New("tenant_id is required")
+)
+
 func (s *JWTService) GenerateTokenWithContext(userID, tenantID uint, email, role string, driverID, senderID *uint) (string, error) {
 	if tenantID == 0 {
-		tenantID = 1
+		return "", ErrMissingTenantID
 	}
 	now := time.Now()
 	claims := UserClaims{
@@ -68,7 +72,7 @@ func (s *JWTService) GenerateTokenWithContext(userID, tenantID uint, email, role
 
 func (s *JWTService) GenerateRefreshToken(userID, tenantID uint, email, role string, driverID, senderID *uint) (string, error) {
 	if tenantID == 0 {
-		tenantID = 1
+		return "", ErrMissingTenantID
 	}
 	now := time.Now()
 	claims := UserClaims{
@@ -94,7 +98,7 @@ func (s *JWTService) GenerateRefreshToken(userID, tenantID uint, email, role str
 // GenerateTrackingToken mints a scoped read-only WebSocket token for a public B2C tracking session.
 func (s *JWTService) GenerateTrackingToken(orderID uint, tenantID uint, numPackage string) (string, error) {
 	if tenantID == 0 {
-		tenantID = 1
+		return "", ErrMissingTenantID
 	}
 	now := time.Now()
 	oid := orderID
@@ -128,7 +132,7 @@ func (s *JWTService) ValidateToken(tokenString string) (*UserClaims, error) {
 
 	if claims, ok := token.Claims.(*UserClaims); ok && token.Valid {
 		if claims.TenantID == 0 {
-			claims.TenantID = 1
+			return nil, ErrMissingTenantID
 		}
 		return claims, nil
 	}

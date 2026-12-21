@@ -66,8 +66,9 @@ func CreateOrFetchRelatedEntitiesFromDTOs(
 	if input.Receiver == nil {
 		return nil, nil, nil, nil, fmt.Errorf("%w: receiver", ErrMissingRelatedInput)
 	}
-	// Upsert atomically inside tx to avoid concurrent email UNIQUE collisions and keep contact info fresh
+	// Upsert atomically inside tx scoped by tenant_id (uq_receivers_tenant_email)
 	receiverEntity := mapReceiverInputToEntity(input.Receiver)
+	receiverEntity.TenantID = input.TenantID
 	if err := receiverRepo.Create(ctx, tx, receiverEntity); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("create receiver: %w", err)
 	}

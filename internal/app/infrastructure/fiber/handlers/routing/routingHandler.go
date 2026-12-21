@@ -65,8 +65,9 @@ func (h *RoutingHandler) OptimizeRoute(ctx fiber.Ctx) error {
 		totalWeight += w.WeightKg
 	}
 	if req.VehicleID != nil && *req.VehicleID > 0 && h.db != nil {
+		tid, isGlobal := middleware.FilterTenantID(ctx)
 		var capKg float64
-		if err := h.db.QueryRow(`SELECT COALESCE(capacity_kg, 500) FROM vehicles WHERE id = $1`, *req.VehicleID).Scan(&capKg); err == nil {
+		if err := h.db.QueryRow(`SELECT COALESCE(capacity_kg, 500) FROM vehicles WHERE id = $1 AND ($2::boolean = true OR tenant_id = $3)`, *req.VehicleID, isGlobal, tid).Scan(&capKg); err == nil {
 			if totalWeight > capKg {
 				capacityWarning = fmt.Sprintf("Peso total (%.1f kg) excede la capacidad del vehículo (%.1f kg)", totalWeight, capKg)
 			}
@@ -100,6 +101,23 @@ func (h *RoutingHandler) GetOrderETA(ctx fiber.Ctx) error {
 	orderID, err := strconv.ParseUint(ctx.Params("id"), 10, 32)
 	if err != nil || orderID == 0 {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_id"})
+	}
+
+	if h.db != nil {
+		var orderTenant uint
+		var orderDriver sql.NullInt64
+		if err := h.db.QueryRowContext(ctx.Context(), `SELECT tenant_id, iddriver FROM orders WHERE id = $1`, orderID).Scan(&orderTenant, &orderDriver); err != nil {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "order_not_found"})
+		}
+		if !middleware.GetScope(ctx).CanAccessTenant(orderTenant) {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "order_not_found"})
+		}
+		if middleware.GetUserRole(ctx) == "driver" {
+			did := middleware.GetDriverID(ctx)
+			if did == nil || !orderDriver.Valid || uint(orderDriver.Int64) != *did {
+				return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden"})
+			}
+		}
 	}
 
 	rows, err := h.db.QueryContext(ctx.Context(), `
@@ -177,7 +195,7 @@ func (h *RoutingHandler) GetOrderETA(ctx fiber.Ctx) error {
 
 // SuggestAssignment recommends the best available driver + vehicle for a set of pending packages (Horizonte 2).
 func (h *RoutingHandler) SuggestAssignment(ctx fiber.Ctx) error {
-	tenantID := middleware.GetTenantID(ctx)
+	tenantID, isGlobal := middleware.FilterTenantID(ctx)
 	var req struct {
 		PackageIDs []uint `json:"package_ids"`
 	}
@@ -187,7 +205,7 @@ func (h *RoutingHandler) SuggestAssignment(ctx fiber.Ctx) error {
 	if len(req.PackageIDs) > 0 {
 		for _, pid := range req.PackageIDs {
 			var w sql.NullFloat64
-			if err := h.db.QueryRow(`SELECT weight FROM packages WHERE id = $1`, pid).Scan(&w); err == nil && w.Valid {
+			if err := h.db.QueryRow(`SELECT weight FROM packages WHERE id = $1 AND ($2::boolean = true OR tenant_id = $3)`, pid, isGlobal, tenantID).Scan(&w); err == nil && w.Valid {
 				totalWeight += w.Float64
 			}
 		}
@@ -200,11 +218,11 @@ func (h *RoutingHandler) SuggestAssignment(ctx fiber.Ctx) error {
 		SELECT d.id, u.name || ' ' || u.lastname, d.license
 		FROM drivers d
 		JOIN users u ON u.id = d.iduser
-		WHERE d.tenant_id = $1 AND d.is_active = true
+		WHERE ($1::boolean = true OR d.tenant_id = $2) AND d.is_active = true
 		  AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.iddriver = d.id AND o.status IN ('asignada', 'en camino'))
 		ORDER BY (SELECT COUNT(*) FROM orders o WHERE o.iddriver = d.id AND o.create_at::date = CURRENT_DATE) ASC, d.id ASC
 		LIMIT 1
-	`, tenantID).Scan(&driverID, &driverName, &license)
+	`, isGlobal, tenantID).Scan(&driverID, &driverName, &license)
 
 	// Best available vehicle fitting totalWeight (tightest capacity >= totalWeight)
 	var vehicleID uint
@@ -213,12 +231,12 @@ func (h *RoutingHandler) SuggestAssignment(ctx fiber.Ctx) error {
 	errV := h.db.QueryRowContext(ctx.Context(), `
 		SELECT v.id, v.plate, v.vehicletype, COALESCE(v.capacity_kg, 500)
 		FROM vehicles v
-		WHERE v.tenant_id = $1 AND COALESCE(v.is_active, true) = true
-		  AND COALESCE(v.capacity_kg, 500) >= $2
+		WHERE ($1::boolean = true OR v.tenant_id = $2) AND COALESCE(v.is_active, true) = true
+		  AND COALESCE(v.capacity_kg, 500) >= $3
 		  AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.idvehicle = v.id AND o.status IN ('asignada', 'en camino'))
 		ORDER BY COALESCE(v.capacity_kg, 500) ASC, v.id ASC
 		LIMIT 1
-	`, tenantID, totalWeight).Scan(&vehicleID, &plate, &vtype, &capKg)
+	`, isGlobal, tenantID, totalWeight).Scan(&vehicleID, &plate, &vtype, &capKg)
 
 	resp := fiber.Map{
 		"total_weight_kg": math.Round(totalWeight*100) / 100,

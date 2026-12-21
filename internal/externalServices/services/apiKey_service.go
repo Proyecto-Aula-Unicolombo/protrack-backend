@@ -11,6 +11,13 @@ import (
 	"time"
 )
 
+var (
+	ErrInvalidAPIKey   = errors.New("invalid API key")
+	ErrTenantSuspended = errors.New("tenant is suspended")
+	ErrMissingTenantID = errors.New("tenant_id is required")
+	ErrTenantNotFound  = errors.New("tenant not found")
+)
+
 type SenderRecord struct {
 	ID              uint       `json:"id"`
 	TenantID        uint       `json:"tenant_id"`
@@ -43,12 +50,14 @@ func (s *APIKeyService) ValidateAPIKey(apiKey string) (*entities.Sender, error) 
 	hashedKey := HashAPIKey(apiKey)
 
 	query := `
-		SELECT id, COALESCE(tenant_id, 1), name, document, address, phonenumber, email, api_key, is_active
-		FROM senders
-		WHERE api_key = $1 AND is_active = true
+		SELECT s.id, s.tenant_id, s.name, s.document, s.address, s.phonenumber, s.email, s.api_key, s.is_active, COALESCE(t.is_active, false)
+		FROM senders s
+		JOIN tenants t ON t.id = s.tenant_id
+		WHERE s.api_key = $1 AND s.is_active = true
 	`
 
 	var sender entities.Sender
+	var tenantActive bool
 	err := s.db.QueryRow(query, hashedKey).Scan(
 		&sender.ID,
 		&sender.TenantID,
@@ -59,25 +68,42 @@ func (s *APIKeyService) ValidateAPIKey(apiKey string) (*entities.Sender, error) 
 		&sender.Email,
 		&sender.APIKey,
 		&sender.IsActive,
+		&tenantActive,
 	)
 
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, errors.New("invalid API key")
+			return nil, ErrInvalidAPIKey
 		}
 		return nil, fmt.Errorf("error validating API key: %w", err)
+	}
+	if !tenantActive {
+		return nil, ErrTenantSuspended
 	}
 
 	return &sender, nil
 }
 
-func (s *APIKeyService) CreateSenderWithAPIKey(name, document, address, phoneNumber, email string) (*entities.Sender, string, error) {
-	return s.CreateSenderWithTenant(1, name, document, address, phoneNumber, email, nil, "standard")
+// ResolveTenantBySlug resolves an active tenant by its public slug.
+func (s *APIKeyService) ResolveTenantBySlug(slug string) (uint, error) {
+	var tid uint
+	var active bool
+	err := s.db.QueryRow(`SELECT id, COALESCE(is_active, false) FROM tenants WHERE LOWER(slug) = LOWER($1)`, slug).Scan(&tid, &active)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, ErrTenantNotFound
+		}
+		return 0, err
+	}
+	if !active {
+		return 0, ErrTenantSuspended
+	}
+	return tid, nil
 }
 
 func (s *APIKeyService) CreateSenderWithTenant(tenantID uint, name, document, address, phoneNumber, email string, userID *uint, planTier string) (*entities.Sender, string, error) {
 	if tenantID == 0 {
-		tenantID = 1
+		return nil, "", ErrMissingTenantID
 	}
 	if planTier == "" {
 		planTier = "standard"
@@ -118,7 +144,7 @@ func (s *APIKeyService) CreateSenderWithTenant(tenantID uint, name, document, ad
 	return &sender, apiKey, nil
 }
 
-func (s *APIKeyService) RotateAPIKey(senderID, tenantID uint) (string, string, error) {
+func (s *APIKeyService) RotateAPIKey(senderID, tenantID uint, isGlobal bool) (string, string, error) {
 	apiKey, err := generateAPIKey()
 	if err != nil {
 		return "", "", err
@@ -126,11 +152,20 @@ func (s *APIKeyService) RotateAPIKey(senderID, tenantID uint) (string, string, e
 	hashedKey := HashAPIKey(apiKey)
 	prefix := apiKey[:16]
 
-	res, err := s.db.Exec(`
-		UPDATE senders
-		SET api_key = $1, api_key_prefix = $2, api_key_rotated_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $3 AND tenant_id = $4
-	`, hashedKey, prefix, senderID, tenantID)
+	var res sql.Result
+	if isGlobal {
+		res, err = s.db.Exec(`
+			UPDATE senders
+			SET api_key = $1, api_key_prefix = $2, api_key_rotated_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+			WHERE id = $3
+		`, hashedKey, prefix, senderID)
+	} else {
+		res, err = s.db.Exec(`
+			UPDATE senders
+			SET api_key = $1, api_key_prefix = $2, api_key_rotated_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+			WHERE id = $3 AND tenant_id = $4
+		`, hashedKey, prefix, senderID, tenantID)
+	}
 	if err != nil {
 		return "", "", fmt.Errorf("error rotating API key: %w", err)
 	}
@@ -141,12 +176,24 @@ func (s *APIKeyService) RotateAPIKey(senderID, tenantID uint) (string, string, e
 	return apiKey, prefix, nil
 }
 
-func (s *APIKeyService) SetSenderActive(senderID, tenantID uint, active bool) error {
-	res, err := s.db.Exec(`
-		UPDATE senders
-		SET is_active = $1, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $2 AND tenant_id = $3
-	`, active, senderID, tenantID)
+func (s *APIKeyService) SetSenderActive(senderID, tenantID uint, isGlobal bool, active bool) error {
+	var (
+		res sql.Result
+		err error
+	)
+	if isGlobal {
+		res, err = s.db.Exec(`
+			UPDATE senders
+			SET is_active = $1, updated_at = CURRENT_TIMESTAMP
+			WHERE id = $2
+		`, active, senderID)
+	} else {
+		res, err = s.db.Exec(`
+			UPDATE senders
+			SET is_active = $1, updated_at = CURRENT_TIMESTAMP
+			WHERE id = $2 AND tenant_id = $3
+		`, active, senderID, tenantID)
+	}
 	if err != nil {
 		return fmt.Errorf("error updating sender status: %w", err)
 	}
@@ -157,7 +204,7 @@ func (s *APIKeyService) SetSenderActive(senderID, tenantID uint, active bool) er
 	return nil
 }
 
-func (s *APIKeyService) ListSenders(tenantID uint, search string, limit, offset int) ([]SenderRecord, int64, error) {
+func (s *APIKeyService) ListSenders(tenantID uint, isGlobal bool, search string, limit, offset int) ([]SenderRecord, int64, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
@@ -168,10 +215,10 @@ func (s *APIKeyService) ListSenders(tenantID uint, search string, limit, offset 
 	var total int64
 	countQuery := `
 		SELECT COUNT(*) FROM senders
-		WHERE tenant_id = $1
-		  AND ($2 = '' OR name ILIKE '%' || $2 || '%' OR email ILIKE '%' || $2 || '%' OR document ILIKE '%' || $2 || '%')
+		WHERE ($1::boolean = true OR tenant_id = $2)
+		  AND ($3 = '' OR name ILIKE '%' || $3 || '%' OR email ILIKE '%' || $3 || '%' OR document ILIKE '%' || $3 || '%')
 	`
-	if err := s.db.QueryRow(countQuery, tenantID, search).Scan(&total); err != nil {
+	if err := s.db.QueryRow(countQuery, isGlobal, tenantID, search).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
@@ -184,16 +231,16 @@ func (s *APIKeyService) ListSenders(tenantID uint, search string, limit, offset 
 			COALESCE(SUM(c.cost_sending), 0) AS total_billed,
 			COALESCE(SUM(CASE WHEN c.is_paid THEN c.cost_sending ELSE 0 END), 0) AS total_paid
 		FROM senders s
-		LEFT JOIN packages p ON p.idsender = s.id AND p.status <> 'cancelado'
+		LEFT JOIN packages p ON p.idsender = s.id AND p.tenant_id = s.tenant_id AND p.status <> 'cancelado'
 		LEFT JOIN comercialinformations c ON c.id = p.idcomercialinformation
-		WHERE s.tenant_id = $1
-		  AND ($2 = '' OR s.name ILIKE '%' || $2 || '%' OR s.email ILIKE '%' || $2 || '%' OR s.document ILIKE '%' || $2 || '%')
+		WHERE ($1::boolean = true OR s.tenant_id = $2)
+		  AND ($3 = '' OR s.name ILIKE '%' || $3 || '%' OR s.email ILIKE '%' || $3 || '%' OR s.document ILIKE '%' || $3 || '%')
 		GROUP BY s.id
 		ORDER BY s.created_at DESC, s.id DESC
-		LIMIT $3 OFFSET $4
+		LIMIT $4 OFFSET $5
 	`
 
-	rows, err := s.db.Query(query, tenantID, search, limit, offset)
+	rows, err := s.db.Query(query, isGlobal, tenantID, search, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -214,7 +261,7 @@ func (s *APIKeyService) ListSenders(tenantID uint, search string, limit, offset 
 	return list, total, rows.Err()
 }
 
-func (s *APIKeyService) GetSenderByID(senderID, tenantID uint) (*SenderRecord, error) {
+func (s *APIKeyService) GetSenderByID(senderID, tenantID uint, isGlobal bool) (*SenderRecord, error) {
 	query := `
 		SELECT
 			s.id, s.tenant_id, s.name, s.document, s.address, s.phonenumber, s.email,
@@ -224,13 +271,13 @@ func (s *APIKeyService) GetSenderByID(senderID, tenantID uint) (*SenderRecord, e
 			COALESCE(SUM(c.cost_sending), 0) AS total_billed,
 			COALESCE(SUM(CASE WHEN c.is_paid THEN c.cost_sending ELSE 0 END), 0) AS total_paid
 		FROM senders s
-		LEFT JOIN packages p ON p.idsender = s.id AND p.status <> 'cancelado'
+		LEFT JOIN packages p ON p.idsender = s.id AND p.tenant_id = s.tenant_id AND p.status <> 'cancelado'
 		LEFT JOIN comercialinformations c ON c.id = p.idcomercialinformation
-		WHERE s.id = $1 AND s.tenant_id = $2
+		WHERE s.id = $1 AND ($2::boolean = true OR s.tenant_id = $3)
 		GROUP BY s.id
 	`
 	var r SenderRecord
-	err := s.db.QueryRow(query, senderID, tenantID).Scan(
+	err := s.db.QueryRow(query, senderID, isGlobal, tenantID).Scan(
 		&r.ID, &r.TenantID, &r.Name, &r.Document, &r.Address, &r.PhoneNumber, &r.Email,
 		&r.APIKeyPrefix, &r.IsActive, &r.WebhookURL, &r.PlanTier, &r.UserID,
 		&r.APIKeyRotatedAt, &r.CreatedAt, &r.TotalPackages, &r.TotalBilled, &r.TotalPaid,
@@ -251,7 +298,7 @@ func (s *APIKeyService) GetSenderByUserID(userID uint) (*SenderRecord, error) {
 			COALESCE(SUM(c.cost_sending), 0) AS total_billed,
 			COALESCE(SUM(CASE WHEN c.is_paid THEN c.cost_sending ELSE 0 END), 0) AS total_paid
 		FROM senders s
-		LEFT JOIN packages p ON p.idsender = s.id AND p.status <> 'cancelado'
+		LEFT JOIN packages p ON p.idsender = s.id AND p.tenant_id = s.tenant_id AND p.status <> 'cancelado'
 		LEFT JOIN comercialinformations c ON c.id = p.idcomercialinformation
 		WHERE s.user_id = $1
 		GROUP BY s.id

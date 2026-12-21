@@ -5,9 +5,11 @@ import (
 	"errors"
 	"protrack-backend/internal/app/domain/entities"
 	"protrack-backend/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/tenantctx"
 )
 
 type CreateVehicleInput struct {
+	TenantID    uint
 	Plate       string
 	Brand       string
 	Model       string
@@ -37,7 +39,11 @@ func (uc *CreateVehicleUseCase) Execute(ctx context.Context, input CreateVehicle
 		return err
 	}
 
+	if input.TenantID == 0 {
+		return tenantctx.ErrMissingTenantContext
+	}
 	vehicle := entities.Vehicle{
+		TenantID:    input.TenantID,
 		Plate:       input.Plate,
 		Brand:       input.Brand,
 		Model:       input.Model,

@@ -1,9 +1,12 @@
 package users
 
 import (
+	"database/sql"
 	"errors"
 	"protrack-backend/internal/app/application/users"
 	"protrack-backend/internal/app/application/users/drivers"
+	"protrack-backend/internal/app/infrastructure/adapters"
+	"protrack-backend/internal/app/infrastructure/saas"
 	"protrack-backend/internal/middleware"
 	"protrack-backend/internal/utils"
 	"strconv"
@@ -19,6 +22,7 @@ type UpdateUserRequest struct {
 	Role        string `json:"role"`
 	PhoneNumber string `json:"phone_number"`
 	NumLicence  string `json:"num_licence"`
+	IsActive    *bool  `json:"is_active,omitempty"`
 }
 
 type CreateUserRequest struct {
@@ -43,6 +47,8 @@ type HandlerUser struct {
 	listUsersUseCase     *users.ListUsers
 	listUsersPaginatedUC *users.ListUsersUseCase
 	updateUserUseCase    *users.UpdateUserUseCase
+	userRepo             *adapters.UserRepositoryPostgres
+	db                   *sql.DB
 }
 
 func NewHandlerUser(
@@ -52,8 +58,9 @@ func NewHandlerUser(
 	listUsersUseCase *users.ListUsers,
 	listUsersPaginatedUC *users.ListUsersUseCase,
 	updateUserUseCase *users.UpdateUserUseCase,
+	extra ...interface{},
 ) *HandlerUser {
-	return &HandlerUser{
+	h := &HandlerUser{
 		createUserUseCase:    createUserUseCase,
 		getUserUseCase:       getUserUseCase,
 		deleteUserUseCase:    deleteUserUseCase,
@@ -61,6 +68,29 @@ func NewHandlerUser(
 		listUsersPaginatedUC: listUsersPaginatedUC,
 		updateUserUseCase:    updateUserUseCase,
 	}
+	for _, dep := range extra {
+		switch d := dep.(type) {
+		case *adapters.UserRepositoryPostgres:
+			h.userRepo = d
+		case *sql.DB:
+			h.db = d
+		}
+	}
+	return h
+}
+
+func (h *HandlerUser) checkUserTenant(ctx fiber.Ctx, userID uint) (bool, error) {
+	if h.db == nil {
+		return true, nil
+	}
+	var targetTenant uint
+	if err := h.db.QueryRow(`SELECT tenant_id FROM users WHERE id = $1`, userID).Scan(&targetTenant); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, users.ErrUserNotFound
+		}
+		return false, err
+	}
+	return middleware.GetScope(ctx).CanAccessTenant(targetTenant), nil
 }
 
 func (h *HandlerUser) CreateUser(ctx fiber.Ctx) error {
@@ -79,8 +109,32 @@ func (h *HandlerUser) CreateUser(ctx fiber.Ctx) error {
 			Message: "Solo un administrador puede crear cuentas de administrador",
 		})
 	}
+	if req.Role == "superadmin" && callerRole != "superadmin" {
+		return ctx.Status(fiber.StatusForbidden).JSON(ErrorResponse{
+			Error:   "forbidden",
+			Message: "Solo el superadmin puede crear otro superadmin",
+		})
+	}
+
+	tenantID, err := middleware.WriteTenantID(ctx)
+	if err != nil {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(ErrorResponse{
+			Error:   "missing_tenant",
+			Message: "Contexto de empresa inválido",
+		})
+	}
+
+	if req.Role == "driver" && h.db != nil {
+		if err := saas.NewQuotaService(h.db).CheckDriverQuota(ctx.Context(), tenantID); err != nil {
+			return ctx.Status(fiber.StatusPaymentRequired).JSON(ErrorResponse{
+				Error:   "quota_exceeded",
+				Message: err.Error(),
+			})
+		}
+	}
 
 	input := users.CreateUserInput{
+		TenantID:    tenantID,
 		Name:        req.Name,
 		LastName:    req.LastName,
 		Email:       req.Email,
@@ -90,7 +144,7 @@ func (h *HandlerUser) CreateUser(ctx fiber.Ctx) error {
 		NumLicence:  req.NumLicence,
 	}
 
-	if err := h.createUserUseCase.Execute(ctx, input); err != nil {
+	if err := h.createUserUseCase.Execute(middleware.RequestContext(ctx), input); err != nil {
 		return h.handleError(ctx, err)
 	}
 
@@ -107,13 +161,23 @@ func (h *HandlerUser) GetUser(ctx fiber.Ctx) error {
 		})
 	}
 
-	// RN-05: Conductores y remitentes solo consultan su propio perfil
 	callerRole := middleware.GetUserRole(ctx)
 	callerID := middleware.GetUserID(ctx)
 	if callerRole != "admin" && callerRole != "superadmin" && callerRole != "coord" && uint(id) != callerID {
 		return ctx.Status(fiber.StatusForbidden).JSON(ErrorResponse{
 			Error:   "forbidden",
 			Message: "Solo puedes consultar tu propio perfil",
+		})
+	}
+
+	allowed, err := h.checkUserTenant(ctx, uint(id))
+	if err != nil {
+		return h.handleGetUserError(ctx, err)
+	}
+	if !allowed {
+		return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{
+			Error:   "user_not_found",
+			Message: "Usuario no registrado",
 		})
 	}
 
@@ -145,6 +209,17 @@ func (h *HandlerUser) UpdateUser(ctx fiber.Ctx) error {
 		})
 	}
 
+	allowed, err := h.checkUserTenant(ctx, uint(id))
+	if err != nil {
+		return h.handleError(ctx, err)
+	}
+	if !allowed {
+		return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{
+			Error:   "user_not_found",
+			Message: "Usuario no registrado",
+		})
+	}
+
 	var req UpdateUserRequest
 	if err := ctx.Bind().Body(&req); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
@@ -153,7 +228,7 @@ func (h *HandlerUser) UpdateUser(ctx fiber.Ctx) error {
 		})
 	}
 
-	// Prevent self-escalation of role
+	// Prevent self-escalation of role (and prevent non-superadmin modifying a superadmin)
 	roleToSet := req.Role
 	if !isPrivileged {
 		roleToSet = ""
@@ -162,6 +237,22 @@ func (h *HandlerUser) UpdateUser(ctx fiber.Ctx) error {
 			Error:   "forbidden",
 			Message: "Solo un administrador puede asignar rol administrador",
 		})
+	} else if roleToSet == "superadmin" && callerRole != "superadmin" {
+		return ctx.Status(fiber.StatusForbidden).JSON(ErrorResponse{
+			Error:   "forbidden",
+			Message: "Solo superadmin puede asignar rol superadmin",
+		})
+	}
+
+	if h.db != nil && callerRole != "superadmin" {
+		var targetRole string
+		_ = h.db.QueryRow(`SELECT role FROM users WHERE id = $1`, id).Scan(&targetRole)
+		if targetRole == "superadmin" {
+			return ctx.Status(fiber.StatusForbidden).JSON(ErrorResponse{
+				Error:   "forbidden",
+				Message: "No puedes modificar una cuenta superadmin",
+			})
+		}
 	}
 
 	input := users.UpdateUserInput{
@@ -177,9 +268,17 @@ func (h *HandlerUser) UpdateUser(ctx fiber.Ctx) error {
 		},
 	}
 
-	if err := h.updateUserUseCase.Execute(ctx, input); err != nil {
+	if err := h.updateUserUseCase.Execute(middleware.RequestContext(ctx), input); err != nil {
 		return h.handleError(ctx, err)
 	}
+
+	if req.IsActive != nil && isPrivileged && h.db != nil {
+		_, _ = h.db.Exec(`UPDATE users SET is_active = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`, *req.IsActive, id)
+		if !*req.IsActive {
+			_, _ = h.db.Exec(`UPDATE refresh_tokens SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND revoked_at IS NULL`, id)
+		}
+	}
+	middleware.InvalidateUserAuthCache(uint(id))
 
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
 		"message": "Usuario actualizado correctamente",
@@ -203,9 +302,32 @@ func (h *HandlerUser) DeleteUser(ctx fiber.Ctx) error {
 		})
 	}
 
-	if err := h.deleteUserUseCase.Execute(ctx, uint(id)); err != nil {
+	allowed, err := h.checkUserTenant(ctx, uint(id))
+	if err != nil {
 		return h.handleDeleteUserError(ctx, err)
 	}
+	if !allowed {
+		return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{
+			Error:   "user_not_found",
+			Message: "Usuario no registrado",
+		})
+	}
+
+	if h.db != nil && !middleware.IsSuperAdmin(ctx) {
+		var targetRole string
+		_ = h.db.QueryRow(`SELECT role FROM users WHERE id = $1`, id).Scan(&targetRole)
+		if targetRole == "superadmin" {
+			return ctx.Status(fiber.StatusForbidden).JSON(ErrorResponse{
+				Error:   "forbidden",
+				Message: "No puedes eliminar una cuenta superadmin",
+			})
+		}
+	}
+
+	if err := h.deleteUserUseCase.Execute(middleware.RequestContext(ctx), uint(id)); err != nil {
+		return h.handleDeleteUserError(ctx, err)
+	}
+	middleware.InvalidateUserAuthCache(uint(id))
 
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
 		"message": "Usuario eliminado correctamente",
@@ -213,6 +335,33 @@ func (h *HandlerUser) DeleteUser(ctx fiber.Ctx) error {
 }
 
 func (h *HandlerUser) ListUsersSimple(ctx fiber.Ctx) error {
+	if h.userRepo != nil {
+		tid, isGlobal := middleware.FilterTenantID(ctx)
+		list, err := h.userRepo.GetAllUsersScoped(tid, isGlobal)
+		if err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
+				Error:   "internal_error",
+				Message: "Error al listar usuarios",
+			})
+		}
+		out := make([]fiber.Map, 0, len(list))
+		for _, u := range list {
+			out = append(out, fiber.Map{
+				"id":        u.ID,
+				"tenant_id": u.TenantID,
+				"name":      u.Name,
+				"last_name": u.LastName,
+				"email":     u.Email,
+				"role":      u.Role,
+				"is_active": u.IsActive,
+			})
+		}
+		return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
+			"data":  out,
+			"total": len(out),
+		})
+	}
+
 	usersList, err := h.listUsersUseCase.Execute()
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
@@ -231,6 +380,37 @@ func (h *HandlerUser) ListUsersPaginated(ctx fiber.Ctx) error {
 	params := utils.GetPaginationParams(ctx)
 	nameOrLastname := ctx.Query("name_or_last_name")
 	role := ctx.Query("role")
+
+	if h.userRepo != nil {
+		tid, isGlobal := middleware.FilterTenantID(ctx)
+		list, err := h.userRepo.ListUsersScoped(tid, isGlobal, params.Limit, params.Offset, nameOrLastname, role)
+		if err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
+				Error:   "internal_error",
+				Message: "Error al listar usuarios",
+			})
+		}
+		total, err := h.userRepo.CountUsersScoped(tid, isGlobal, nameOrLastname, role)
+		if err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
+				Error:   "internal_error",
+				Message: "Error al contar usuarios",
+			})
+		}
+		out := make([]fiber.Map, 0, len(list))
+		for _, u := range list {
+			out = append(out, fiber.Map{
+				"id":        u.ID,
+				"tenant_id": u.TenantID,
+				"name":      u.Name,
+				"last_name": u.LastName,
+				"email":     u.Email,
+				"role":      u.Role,
+				"is_active": u.IsActive,
+			})
+		}
+		return ctx.JSON(utils.NewPaginationResponse(out, int(total), params.Page, params.Limit))
+	}
 
 	usersOutputs, total, err := h.listUsersPaginatedUC.Execute(users.ListUserInput{
 		Limit:          params.Limit,

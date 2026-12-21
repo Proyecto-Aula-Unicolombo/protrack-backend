@@ -8,6 +8,7 @@ import (
 
 	"protrack-backend/internal/app/domain/ports/repository"
 	"protrack-backend/internal/app/domain/states"
+	"protrack-backend/internal/app/domain/tenantctx"
 )
 
 type AssignOrderInput struct {
@@ -59,21 +60,25 @@ func (uc *AssignOrderUseCase) Execute(ctx context.Context, input AssignOrderInpu
 		}
 	}()
 
-	// Lock order row
+	// Lock order row and enforce tenant isolation
 	var currentStatus string
-	if err := tx.QueryRowContext(ctx, `SELECT status FROM orders WHERE id = $1 FOR UPDATE`, input.OrderID).Scan(&currentStatus); err != nil {
+	var orderTenantID uint
+	if err := tx.QueryRowContext(ctx, `SELECT status, tenant_id FROM orders WHERE id = $1 FOR UPDATE`, input.OrderID).Scan(&currentStatus, &orderTenantID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrOrderNotFound
 		}
 		return fmt.Errorf("lock order: %w", err)
 	}
+	if scope, ok := tenantctx.FromContext(ctx); ok && !scope.CanAccessTenant(orderTenantID) {
+		return ErrOrderNotFound
+	}
 	if states.IsOrderTerminal(currentStatus) {
 		return ErrOrderCannotBeReassigned
 	}
 
-	// Lock and validate driver availability (RN-21)
+	// Lock and validate driver availability in same tenant (RN-21)
 	var driverActive bool
-	if err := tx.QueryRowContext(ctx, `SELECT is_active FROM drivers WHERE id = $1 FOR UPDATE`, input.DriverID).Scan(&driverActive); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT is_active FROM drivers WHERE id = $1 AND tenant_id = $2 FOR UPDATE`, input.DriverID, orderTenantID).Scan(&driverActive); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrDriverNotFound
 		}
@@ -85,17 +90,17 @@ func (uc *AssignOrderUseCase) Execute(ctx context.Context, input AssignOrderInpu
 	var driverBusy int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM orders
-		WHERE iddriver = $1 AND id <> $2 AND status IN ('asignada', 'en camino')
-	`, input.DriverID, input.OrderID).Scan(&driverBusy); err != nil {
+		WHERE iddriver = $1 AND tenant_id = $2 AND id <> $3 AND status IN ('asignada', 'en camino')
+	`, input.DriverID, orderTenantID, input.OrderID).Scan(&driverBusy); err != nil {
 		return fmt.Errorf("check driver busy: %w", err)
 	}
 	if driverBusy > 0 {
 		return ErrDriverUnavailable
 	}
 
-	// Lock and validate vehicle availability (RN-21)
+	// Lock and validate vehicle availability in same tenant (RN-21)
 	var vehicleActive bool
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(is_active, true) FROM vehicles WHERE id = $1 FOR UPDATE`, input.VehicleID).Scan(&vehicleActive); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(is_active, true) FROM vehicles WHERE id = $1 AND tenant_id = $2 FOR UPDATE`, input.VehicleID, orderTenantID).Scan(&vehicleActive); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrVehicleNotFound
 		}
@@ -107,8 +112,8 @@ func (uc *AssignOrderUseCase) Execute(ctx context.Context, input AssignOrderInpu
 	var vehicleBusy int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM orders
-		WHERE idvehicle = $1 AND id <> $2 AND status IN ('asignada', 'en camino')
-	`, input.VehicleID, input.OrderID).Scan(&vehicleBusy); err != nil {
+		WHERE idvehicle = $1 AND tenant_id = $2 AND id <> $3 AND status IN ('asignada', 'en camino')
+	`, input.VehicleID, orderTenantID, input.OrderID).Scan(&vehicleBusy); err != nil {
 		return fmt.Errorf("check vehicle busy: %w", err)
 	}
 	if vehicleBusy > 0 {
@@ -123,16 +128,16 @@ func (uc *AssignOrderUseCase) Execute(ctx context.Context, input AssignOrderInpu
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE orders
 		SET iddriver = $1, idvehicle = $2, status = $3, assigned_at = COALESCE(assigned_at, CURRENT_TIMESTAMP)
-		WHERE id = $4
-	`, input.DriverID, input.VehicleID, nextStatus, input.OrderID); err != nil {
+		WHERE id = $4 AND tenant_id = $5
+	`, input.DriverID, input.VehicleID, nextStatus, input.OrderID, orderTenantID); err != nil {
 		return fmt.Errorf("update order assignment: %w", err)
 	}
 
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE packages
 		SET status = 'asignado', updated_at = CURRENT_TIMESTAMP
-		WHERE idorder = $1 AND status = 'pendiente'
-	`, input.OrderID); err != nil {
+		WHERE idorder = $1 AND tenant_id = $2 AND status = 'pendiente'
+	`, input.OrderID, orderTenantID); err != nil {
 		return fmt.Errorf("update packages status: %w", err)
 	}
 

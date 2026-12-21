@@ -8,10 +8,12 @@ import (
 	"math/big"
 	"protrack-backend/internal/app/domain/entities"
 	"protrack-backend/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/domain/tenantctx"
 	"protrack-backend/internal/utils"
 )
 
 type CreateDriverInput struct {
+	TenantID   uint
 	Name       string
 	LastName   string
 	Email      string
@@ -84,7 +86,11 @@ func (uc *CreateDriverUseCase) Execute(ctx context.Context, input CreateDriverIn
 		}
 	}()
 
+	if input.TenantID == 0 {
+		return nil, tenantctx.ErrMissingTenantContext
+	}
 	user := entities.User{
+		TenantID: input.TenantID,
 		Name:     input.Name,
 		LastName: input.LastName,
 		Email:    input.Email,
@@ -97,6 +103,7 @@ func (uc *CreateDriverUseCase) Execute(ctx context.Context, input CreateDriverIn
 	}
 
 	driver := entities.Driver{
+		TenantID:    input.TenantID,
 		UserID:      user.ID,
 		PhoneNumber: input.Phone,
 		LicenseNo:   input.NumLicence,

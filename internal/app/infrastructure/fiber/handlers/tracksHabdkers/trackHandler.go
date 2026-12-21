@@ -124,7 +124,7 @@ func (h *TrackHandler) RegisterTrack(ctx fiber.Ctx) error {
 		var did sql.NullInt64
 		var dName, dLast sql.NullString
 		err := h.db.QueryRowContext(ctx.Context(), `
-			SELECT o.status, COALESCE(o.tenant_id, 1), o.iddriver, u.name, u.lastname
+			SELECT o.status, o.tenant_id, o.iddriver, u.name, u.lastname
 			FROM orders o
 			LEFT JOIN drivers d ON d.id = o.iddriver
 			LEFT JOIN users u ON u.id = d.iduser
@@ -135,6 +135,9 @@ func (h *TrackHandler) RegisterTrack(ctx fiber.Ctx) error {
 				return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "order_not_found", "message": "Orden no encontrada"})
 			}
 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "db_error"})
+		}
+		if !middleware.GetScope(ctx).CanAccessTenant(tenantID) {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "order_not_found", "message": "Orden no encontrada"})
 		}
 
 		if did.Valid {
@@ -161,12 +164,12 @@ func (h *TrackHandler) RegisterTrack(ctx fiber.Ctx) error {
 			})
 		}
 
-		// Insert GPS track preserving client recorded_at timestamp (critical for offline replay!)
+		// Insert GPS track preserving client recorded_at timestamp + tenant_id
 		err = h.db.QueryRowContext(ctx.Context(), `
-			INSERT INTO tracks (timestamp, recorded_at, location, accuracy_m, speed_kmh, heading, is_simulated, idorder)
-			VALUES (CURRENT_TIMESTAMP, $1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography, $4, $5, $6, $7, $8)
+			INSERT INTO tracks (tenant_id, timestamp, recorded_at, location, accuracy_m, speed_kmh, heading, is_simulated, idorder)
+			VALUES ($1, CURRENT_TIMESTAMP, $2, ST_SetSRID(ST_MakePoint($3, $4), 4326)::geography, $5, $6, $7, $8, $9)
 			RETURNING id
-		`, recordedAt, lng, lat, req.AccuracyM, req.SpeedKmh, req.Heading, req.IsSimulated, *req.OrderID).Scan(&trackID)
+		`, tenantID, recordedAt, lng, lat, req.AccuracyM, req.SpeedKmh, req.Heading, req.IsSimulated, *req.OrderID).Scan(&trackID)
 		if err != nil {
 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "track_insert_failed", "message": "No se pudo guardar el registro GPS"})
 		}
@@ -233,7 +236,24 @@ func (h *TrackHandler) GetOrderTracks(ctx fiber.Ctx) error {
 		}
 	}
 
-	output, err := h.getOrderTracksUC.Execute(ctx.Context(), tracks.GetOrderTracksInput{
+	if h.db != nil {
+		var orderTenant uint
+		var orderDriver sql.NullInt64
+		if err := h.db.QueryRowContext(ctx.Context(), `SELECT tenant_id, iddriver FROM orders WHERE id = $1`, orderID).Scan(&orderTenant, &orderDriver); err != nil {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not_found", "message": "Orden no encontrada"})
+		}
+		if !middleware.GetScope(ctx).CanAccessTenant(orderTenant) {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not_found", "message": "Orden no encontrada"})
+		}
+		if middleware.GetUserRole(ctx) == "driver" {
+			did := middleware.GetDriverID(ctx)
+			if did == nil || !orderDriver.Valid || uint(orderDriver.Int64) != *did {
+				return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden", "message": "Solo puedes consultar tracks de tus órdenes"})
+			}
+		}
+	}
+
+	output, err := h.getOrderTracksUC.Execute(middleware.RequestContext(ctx), tracks.GetOrderTracksInput{
 		OrderID: uint(orderID),
 		Limit:   limit,
 	})
@@ -253,6 +273,7 @@ func (h *TrackHandler) GetOrderTracks(ctx fiber.Ctx) error {
 
 func (h *TrackHandler) GetActiveDriversLocations(ctx fiber.Ctx) error {
 	if h.db != nil {
+		tid, isGlobal := middleware.FilterTenantID(ctx)
 		rows, err := h.db.QueryContext(ctx.Context(), `
 			SELECT
 				o.id AS order_id,
@@ -278,9 +299,9 @@ func (h *TrackHandler) GetActiveDriversLocations(ctx fiber.Ctx) error {
 				LIMIT 1
 			) t ON true
 			WHERE o.status IN ('asignada', 'en camino', 'incidente')
-			  AND o.tenant_id = $1
+			  AND ($1::boolean = true OR o.tenant_id = $2)
 			ORDER BY o.id DESC
-		`, middleware.GetTenantID(ctx))
+		`, isGlobal, tid)
 		if err == nil {
 			defer rows.Close()
 			list := make([]fiber.Map, 0)

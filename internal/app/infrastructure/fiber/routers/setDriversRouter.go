@@ -21,7 +21,7 @@ func SetDriverRouter(apiv1 fiber.Router, db *sql.DB) {
 	updateStatusDriverUC := drivers.NewUpdateStatusDriverUseCase(driverRepo)
 	listDriverUnassignedUC := drivers.NewListDriverUnassignedUseCase(driverRepo)
 
-	handler := drivershandler.NewHandlerDrivers(createDriverUC, listDriverUC, getDriverByIdUC, updateStatusDriverUC, listDriverUnassignedUC)
+	handler := drivershandler.NewHandlerDrivers(createDriverUC, listDriverUC, getDriverByIdUC, updateStatusDriverUC, listDriverUnassignedUC, driverRepo, db)
 
 	adminOnly := middleware.RequireRoles("admin", "coord")
 	driversGroup := apiv1.Group("/drivers")

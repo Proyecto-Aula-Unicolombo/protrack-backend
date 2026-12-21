@@ -41,23 +41,26 @@ func (r *ReportDataFetcherPostgres) FetchReportData(packageId uint) (*events.Rep
 			id_info.signature_received,
 			id_info.evidence_hash,
 			id_info.delivered_lat,
-			id_info.delivered_lng
+			id_info.delivered_lng,
+			COALESCE(NULLIF(t.coordinator_email, ''), '') AS tenant_coordinator_email
 		FROM packages p
 		INNER JOIN addresspackages ap ON ap.id = p.idaddresspackage
 		INNER JOIN senders s ON s.id = p.idsender
+		LEFT JOIN tenants t ON t.id = p.tenant_id
 		LEFT JOIN informationdeliveries id_info ON id_info.idpackage = p.id
 		WHERE p.id = $1
 		LIMIT 1
 	`
 	var (
-		evt                events.ReportGeneratedEvent
-		infoDeliveryID     sql.NullInt64
-		observation        sql.NullString
-		reasonCancellation sql.NullString
-		signature          sql.NullString
-		evidenceHash       sql.NullString
-		deliveredLat       sql.NullFloat64
-		deliveredLng       sql.NullFloat64
+		evt                    events.ReportGeneratedEvent
+		infoDeliveryID         sql.NullInt64
+		observation            sql.NullString
+		reasonCancellation     sql.NullString
+		signature              sql.NullString
+		evidenceHash           sql.NullString
+		deliveredLat           sql.NullFloat64
+		deliveredLng           sql.NullFloat64
+		tenantCoordinatorEmail string
 	)
 
 	err := r.db.QueryRowContext(ctx, query, packageId).Scan(
@@ -77,6 +80,7 @@ func (r *ReportDataFetcherPostgres) FetchReportData(packageId uint) (*events.Rep
 		&evidenceHash,
 		&deliveredLat,
 		&deliveredLng,
+		&tenantCoordinatorEmail,
 	)
 
 	if err != nil {
@@ -110,7 +114,11 @@ func (r *ReportDataFetcherPostgres) FetchReportData(packageId uint) (*events.Rep
 		evt.DeliveredLng = &v
 	}
 
-	evt.CoordinatorEmail = r.coordinatorEmail
+	if tenantCoordinatorEmail != "" {
+		evt.CoordinatorEmail = tenantCoordinatorEmail
+	} else {
+		evt.CoordinatorEmail = r.coordinatorEmail
+	}
 	evt.OccurredAt = time.Now()
 
 	return &evt, nil

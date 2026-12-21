@@ -8,6 +8,7 @@ import (
 
 type Track struct {
 	ID          uint
+	TenantID    uint
 	Timestamp   time.Time
 	RecordedAt  time.Time
 	Location    *geom.Point

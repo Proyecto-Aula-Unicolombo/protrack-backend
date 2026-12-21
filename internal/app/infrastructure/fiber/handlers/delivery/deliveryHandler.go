@@ -10,6 +10,7 @@ import (
 	"protrack-backend/internal/app/domain/services"
 	"protrack-backend/internal/app/domain/states"
 	"protrack-backend/internal/app/infrastructure/adapters/ws"
+	"protrack-backend/internal/app/infrastructure/saas"
 	"protrack-backend/internal/app/infrastructure/storage"
 	"protrack-backend/internal/middleware"
 	"strconv"
@@ -78,6 +79,8 @@ func NewDeliveryHandler(
 func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 	var req ReportDeliveryRequest
 
+	callerTenantID := middleware.GetTenantID(ctx)
+	quotaSvc := saas.NewQuotaService(h.db)
 	if strings.HasPrefix(ctx.Get("Content-Type"), "multipart/form-data") {
 		pkgID, err := strconv.ParseUint(ctx.FormValue("package_id"), 10, 32)
 		if err != nil || pkgID == 0 {
@@ -103,8 +106,12 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 				data, _ := io.ReadAll(f)
 				_ = f.Close()
 				if h.storageSvc != nil && len(data) > 0 {
-					obj, err := h.storageSvc.SaveBytes(data, "pod", filepath.Ext(photoFile.Filename), photoFile.Header.Get("Content-Type"))
+					if err := quotaSvc.CheckStorageQuota(ctx.Context(), callerTenantID, int64(len(data))); err != nil {
+						return ctx.Status(fiber.StatusPaymentRequired).JSON(fiber.Map{"error": "storage_quota_exceeded", "message": err.Error()})
+					}
+					obj, err := h.storageSvc.SaveBytesForTenant(callerTenantID, data, "pod", filepath.Ext(photoFile.Filename), photoFile.Header.Get("Content-Type"))
 					if err == nil {
+						quotaSvc.RecordStorageUsage(ctx.Context(), callerTenantID, int64(obj.SizeBytes))
 						req.PhotoDelivery = obj.URL
 					}
 				}
@@ -118,8 +125,9 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 				data, _ := io.ReadAll(f)
 				_ = f.Close()
 				if h.storageSvc != nil && len(data) > 0 {
-					obj, err := h.storageSvc.SaveBytes(data, "signatures", filepath.Ext(sigFile.Filename), sigFile.Header.Get("Content-Type"))
+					obj, err := h.storageSvc.SaveBytesForTenant(callerTenantID, data, "signatures", filepath.Ext(sigFile.Filename), sigFile.Header.Get("Content-Type"))
 					if err == nil {
+						quotaSvc.RecordStorageUsage(ctx.Context(), callerTenantID, int64(obj.SizeBytes))
 						req.SignatureReceived = &obj.URL
 					}
 				}
@@ -145,13 +153,14 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 	photoURL := req.PhotoDelivery
 	var evidenceHash string
 	if h.storageSvc != nil {
-		obj, err := h.storageSvc.SaveMedia(req.PhotoDelivery, "pod")
+		obj, err := h.storageSvc.SaveMediaForTenant(callerTenantID, req.PhotoDelivery, "pod")
 		if err != nil {
 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 				"error":   "invalid_photo",
 				"message": "No se pudo procesar la fotografía de entrega: " + err.Error(),
 			})
 		}
+		quotaSvc.RecordStorageUsage(ctx.Context(), callerTenantID, int64(obj.SizeBytes))
 		photoURL = obj.URL
 		evidenceHash = obj.SHA256Hash
 	}
@@ -159,7 +168,8 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 	var sigURL *string
 	if req.SignatureReceived != nil && strings.TrimSpace(*req.SignatureReceived) != "" {
 		if h.storageSvc != nil {
-			if obj, err := h.storageSvc.SaveMedia(*req.SignatureReceived, "signatures"); err == nil {
+			if obj, err := h.storageSvc.SaveMediaForTenant(callerTenantID, *req.SignatureReceived, "signatures"); err == nil {
+				quotaSvc.RecordStorageUsage(ctx.Context(), callerTenantID, int64(obj.SizeBytes))
 				sigURL = &obj.URL
 			}
 		} else {
@@ -185,7 +195,7 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 	var orderDriverID sql.NullInt64
 	var tenantID uint
 	err = tx.QueryRowContext(ctx.Context(), `
-		SELECT p.status, p.idorder, COALESCE(p.tenant_id, 1), o.iddriver
+		SELECT p.status, p.idorder, p.tenant_id, o.iddriver
 		FROM packages p
 		LEFT JOIN orders o ON o.id = p.idorder
 		WHERE p.id = $1
@@ -196,6 +206,9 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "package_not_found", "message": "Paquete no encontrado"})
 		}
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "db_error"})
+	}
+	if !middleware.GetScope(ctx).CanAccessTenant(tenantID) {
+		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "package_not_found", "message": "Paquete no encontrado"})
 	}
 
 	// RN-05: Driver can only deliver packages in their own assigned order
@@ -225,8 +238,8 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 
 	var deliveryID uint
 	err = tx.QueryRowContext(ctx.Context(), `
-		INSERT INTO informationdeliveries (observations, signature_received, photo_delivery, evidence_hash, delivered_lat, delivered_lng, delivered_at, idpackage)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO informationdeliveries (tenant_id, observations, signature_received, photo_delivery, evidence_hash, delivered_lat, delivered_lng, delivered_at, idpackage)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (idpackage) DO UPDATE SET
 			observations = EXCLUDED.observations,
 			signature_received = EXCLUDED.signature_received,
@@ -236,7 +249,7 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 			delivered_lng = EXCLUDED.delivered_lng,
 			delivered_at = EXCLUDED.delivered_at
 		RETURNING id
-	`, req.Observation, sigURL, photoURL, evidenceHash, req.Latitude, req.Longitude, deliveredAt, req.PackageID).Scan(&deliveryID)
+	`, tenantID, req.Observation, sigURL, photoURL, evidenceHash, req.Latitude, req.Longitude, deliveredAt, req.PackageID).Scan(&deliveryID)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "pod_save_failed", "message": "Error guardando comprobante POD"})
 	}
@@ -256,13 +269,13 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 		oid := uint(orderID.Int64)
 		if req.Latitude != nil && req.Longitude != nil && (*req.Latitude != 0 || *req.Longitude != 0) {
 			_, _ = tx.ExecContext(ctx.Context(), `
-				INSERT INTO deliverystops (stoplocation, typestop, timestamp, description, evidence, priority, idorder, idpackage)
-				VALUES (ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, 'Entrega', $3, $4, $5, 5, $6, $7)
-			`, *req.Longitude, *req.Latitude, deliveredAt, req.Observation, photoURL, oid, req.PackageID)
+				INSERT INTO deliverystops (tenant_id, stoplocation, typestop, timestamp, description, evidence, priority, idorder, idpackage)
+				VALUES ($1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography, 'Entrega', $4, $5, $6, 5, $7, $8)
+			`, tenantID, *req.Longitude, *req.Latitude, deliveredAt, req.Observation, photoURL, oid, req.PackageID)
 			_, _ = tx.ExecContext(ctx.Context(), `
-				INSERT INTO tracks (timestamp, recorded_at, location, idorder)
-				VALUES (CURRENT_TIMESTAMP, $1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography, $4)
-			`, deliveredAt, *req.Longitude, *req.Latitude, oid)
+				INSERT INTO tracks (tenant_id, timestamp, recorded_at, location, idorder)
+				VALUES ($1, CURRENT_TIMESTAMP, $2, ST_SetSRID(ST_MakePoint($3, $4), 4326)::geography, $5)
+			`, tenantID, deliveredAt, *req.Longitude, *req.Latitude, oid)
 		}
 
 		// Auto-complete order cleanly when ALL packages in the order are delivered (keeping idvehicle intact!)
@@ -320,7 +333,8 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 // ReportIncident implements CU19, RN-29, RN-31 (no POD overwrite), RN-32 (unified incidents table + stop + report).
 func (h *DeliveryHandler) ReportIncident(ctx fiber.Ctx) error {
 	var req ReportIncidentRequest
-
+	callerTenantID := middleware.GetTenantID(ctx)
+	quotaSvc := saas.NewQuotaService(h.db)
 	if strings.HasPrefix(ctx.Get("Content-Type"), "multipart/form-data") {
 		if pkgID, err := strconv.ParseUint(ctx.FormValue("package_id"), 10, 32); err == nil {
 			req.PackageID = uint(pkgID)
@@ -353,8 +367,9 @@ func (h *DeliveryHandler) ReportIncident(ctx fiber.Ctx) error {
 				data, _ := io.ReadAll(f)
 				_ = f.Close()
 				if h.storageSvc != nil && len(data) > 0 {
-					obj, err := h.storageSvc.SaveBytes(data, "incidents", filepath.Ext(photoFile.Filename), photoFile.Header.Get("Content-Type"))
+					obj, err := h.storageSvc.SaveBytesForTenant(callerTenantID, data, "incidents", filepath.Ext(photoFile.Filename), photoFile.Header.Get("Content-Type"))
 					if err == nil {
+						quotaSvc.RecordStorageUsage(ctx.Context(), callerTenantID, int64(obj.SizeBytes))
 						req.PhotoEvidence = &obj.URL
 					}
 				}
@@ -393,10 +408,11 @@ func (h *DeliveryHandler) ReportIncident(ctx fiber.Ctx) error {
 	var evidenceHash *string
 	if req.PhotoEvidence != nil && strings.TrimSpace(*req.PhotoEvidence) != "" {
 		if h.storageSvc != nil {
-			obj, err := h.storageSvc.SaveMedia(*req.PhotoEvidence, "incidents")
+			obj, err := h.storageSvc.SaveMediaForTenant(callerTenantID, *req.PhotoEvidence, "incidents")
 			if err != nil {
 				return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_evidence", "message": err.Error()})
 			}
+			quotaSvc.RecordStorageUsage(ctx.Context(), callerTenantID, int64(obj.SizeBytes))
 			evidenceURL = &obj.URL
 			evidenceHash = &obj.SHA256Hash
 		} else {
@@ -412,13 +428,13 @@ func (h *DeliveryHandler) ReportIncident(ctx fiber.Ctx) error {
 
 	var resolvedOrderID uint
 	var driverID *uint
-	var tenantID uint = 1
+	var tenantID uint
 	var pkgStatus string
 
 	if req.PackageID > 0 {
 		var oid, did sql.NullInt64
 		err := tx.QueryRowContext(ctx.Context(), `
-			SELECT p.status, p.idorder, COALESCE(p.tenant_id, 1), o.iddriver
+			SELECT p.status, p.idorder, p.tenant_id, o.iddriver
 			FROM packages p
 			LEFT JOIN orders o ON o.id = p.idorder
 			WHERE p.id = $1
@@ -429,6 +445,9 @@ func (h *DeliveryHandler) ReportIncident(ctx fiber.Ctx) error {
 				return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "package_not_found", "message": "Paquete no encontrado"})
 			}
 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "db_error"})
+		}
+		if !middleware.GetScope(ctx).CanAccessTenant(tenantID) {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "package_not_found", "message": "Paquete no encontrado"})
 		}
 
 		// RN-31: NEVER overwrite POD of an already delivered package!
@@ -449,8 +468,11 @@ func (h *DeliveryHandler) ReportIncident(ctx fiber.Ctx) error {
 	} else if req.OrderID != nil {
 		resolvedOrderID = *req.OrderID
 		var did sql.NullInt64
-		err := tx.QueryRowContext(ctx.Context(), `SELECT COALESCE(tenant_id, 1), iddriver FROM orders WHERE id = $1`, resolvedOrderID).Scan(&tenantID, &did)
+		err := tx.QueryRowContext(ctx.Context(), `SELECT tenant_id, iddriver FROM orders WHERE id = $1`, resolvedOrderID).Scan(&tenantID, &did)
 		if err != nil {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "order_not_found", "message": "Orden no encontrada"})
+		}
+		if !middleware.GetScope(ctx).CanAccessTenant(tenantID) {
 			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "order_not_found", "message": "Orden no encontrada"})
 		}
 		if did.Valid {
@@ -477,8 +499,9 @@ func (h *DeliveryHandler) ReportIncident(ctx fiber.Ctx) error {
 		})
 	}
 
-	// Determine lat/lng (fallback to latest order track if omitted by client)
-	lat, lng := 10.3910, -75.4794 // Cartagena fallback
+	// Determine lat/lng (fallback to latest order track, then tenant default coords)
+	lat, lng := 10.3910, -75.4794
+	_ = tx.QueryRowContext(ctx.Context(), `SELECT COALESCE(default_lat, 10.3910), COALESCE(default_lng, -75.4794) FROM tenants WHERE id = $1`, tenantID).Scan(&lat, &lng)
 	if req.Latitude != nil && req.Longitude != nil && (*req.Latitude != 0 || *req.Longitude != 0) {
 		lat, lng = *req.Latitude, *req.Longitude
 	} else {
@@ -498,10 +521,10 @@ func (h *DeliveryHandler) ReportIncident(ctx fiber.Ctx) error {
 		pkgIDArg = req.PackageID
 	}
 	err = tx.QueryRowContext(ctx.Context(), `
-		INSERT INTO deliverystops (stoplocation, typestop, timestamp, description, evidence, priority, idorder, idpackage)
-		VALUES (ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, 'Incidente', CURRENT_TIMESTAMP, $3, $4, 10, $5, $6)
+		INSERT INTO deliverystops (tenant_id, stoplocation, typestop, timestamp, description, evidence, priority, idorder, idpackage)
+		VALUES ($1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography, 'Incidente', CURRENT_TIMESTAMP, $4, $5, 10, $6, $7)
 		RETURNING id
-	`, lng, lat, description, evidenceURL, resolvedOrderID, pkgIDArg).Scan(&stopID)
+	`, tenantID, lng, lat, description, evidenceURL, resolvedOrderID, pkgIDArg).Scan(&stopID)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "stop_create_failed"})
 	}
@@ -526,14 +549,14 @@ func (h *DeliveryHandler) ReportIncident(ctx fiber.Ctx) error {
 			reasonText = strings.TrimSpace(*req.ReasonCancellation)
 		}
 		_, err = tx.ExecContext(ctx.Context(), `
-			INSERT INTO informationdeliveries (observations, photo_delivery, evidence_hash, reason_cancellation, delivered_lat, delivered_lng, idpackage)
-			VALUES ($1, COALESCE($2, ''), $3, $4, $5, $6, $7)
+			INSERT INTO informationdeliveries (tenant_id, observations, photo_delivery, evidence_hash, reason_cancellation, delivered_lat, delivered_lng, idpackage)
+			VALUES ($1, $2, COALESCE($3, ''), $4, $5, $6, $7, $8)
 			ON CONFLICT (idpackage) DO UPDATE SET
 				observations = EXCLUDED.observations,
 				photo_delivery = COALESCE(NULLIF(EXCLUDED.photo_delivery, ''), informationdeliveries.photo_delivery),
 				evidence_hash = COALESCE(EXCLUDED.evidence_hash, informationdeliveries.evidence_hash),
 				reason_cancellation = EXCLUDED.reason_cancellation
-		`, description, evidenceURL, evidenceHash, reasonText, lat, lng, req.PackageID)
+		`, tenantID, description, evidenceURL, evidenceHash, reasonText, lat, lng, req.PackageID)
 		if err != nil {
 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "info_delivery_failed"})
 		}
@@ -601,7 +624,31 @@ func (h *DeliveryHandler) GetPackageReportByPackageID(ctx fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_package_id", "message": "Package ID inválido"})
 	}
 
-	report, err := h.getPackageReportUC.ExecuteByPackageID(ctx.Context(), uint(packageID))
+	if h.db != nil {
+		var pkgTenant, pkgSender uint
+		var orderDriver sql.NullInt64
+		if err := h.db.QueryRowContext(ctx.Context(), `
+			SELECT p.tenant_id, p.idsender, o.iddriver
+			FROM packages p LEFT JOIN orders o ON o.id = p.idorder
+			WHERE p.id = $1
+		`, packageID).Scan(&pkgTenant, &pkgSender, &orderDriver); err != nil {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not_found", "message": "Reporte no encontrado"})
+		}
+		if !middleware.GetScope(ctx).CanAccessTenant(pkgTenant) {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not_found", "message": "Reporte no encontrado"})
+		}
+		if middleware.GetUserRole(ctx) == "sender" && middleware.GetSenderID(ctx) != pkgSender {
+			return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden", "message": "Solo puedes consultar reportes de tus paquetes"})
+		}
+		if middleware.GetUserRole(ctx) == "driver" {
+			did := middleware.GetDriverID(ctx)
+			if did == nil || !orderDriver.Valid || uint(orderDriver.Int64) != *did {
+				return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden", "message": "Solo puedes consultar reportes de tus entregas"})
+			}
+		}
+	}
+
+	report, err := h.getPackageReportUC.ExecuteByPackageID(middleware.RequestContext(ctx), uint(packageID))
 	if err != nil {
 		return h.handleError(ctx, err)
 	}
@@ -617,7 +664,33 @@ func (h *DeliveryHandler) GetPackageReportByReportID(ctx fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_report_id", "message": "Report ID inválido"})
 	}
 
-	report, err := h.getPackageReportUC.ExecuteByReportID(ctx.Context(), uint(reportID))
+	if h.db != nil {
+		var pkgTenant, pkgSender uint
+		var orderDriver sql.NullInt64
+		if err := h.db.QueryRowContext(ctx.Context(), `
+			SELECT p.tenant_id, p.idsender, o.iddriver
+			FROM informationdeliveries idv
+			JOIN packages p ON p.id = idv.idpackage
+			LEFT JOIN orders o ON o.id = p.idorder
+			WHERE idv.id = $1
+		`, reportID).Scan(&pkgTenant, &pkgSender, &orderDriver); err != nil {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not_found", "message": "Reporte no encontrado"})
+		}
+		if !middleware.GetScope(ctx).CanAccessTenant(pkgTenant) {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not_found", "message": "Reporte no encontrado"})
+		}
+		if middleware.GetUserRole(ctx) == "sender" && middleware.GetSenderID(ctx) != pkgSender {
+			return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden", "message": "Solo puedes consultar reportes de tus paquetes"})
+		}
+		if middleware.GetUserRole(ctx) == "driver" {
+			did := middleware.GetDriverID(ctx)
+			if did == nil || !orderDriver.Valid || uint(orderDriver.Int64) != *did {
+				return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden", "message": "Solo puedes consultar reportes de tus entregas"})
+			}
+		}
+	}
+
+	report, err := h.getPackageReportUC.ExecuteByReportID(middleware.RequestContext(ctx), uint(reportID))
 	if err != nil {
 		return h.handleError(ctx, err)
 	}

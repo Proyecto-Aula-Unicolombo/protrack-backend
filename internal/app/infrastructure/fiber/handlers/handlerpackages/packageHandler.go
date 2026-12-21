@@ -5,6 +5,7 @@ import (
 	"fmt"
 	usepackages "protrack-backend/internal/app/application/UsePackages"
 	related "protrack-backend/internal/app/application/UsePackages/related"
+	"protrack-backend/internal/app/infrastructure/saas"
 	"protrack-backend/internal/app/infrastructure/storage"
 	"protrack-backend/internal/middleware"
 	"protrack-backend/internal/utils"
@@ -104,8 +105,19 @@ func (h *PackageHandler) CreatePackage(ctx fiber.Ctx) error {
 func (h *PackageHandler) createSinglePackage(ctx fiber.Ctx, req CreatePackageRequest) error {
 	senderDoc, _ := ctx.Locals("sender_document").(string)
 	senderID := middleware.GetSenderID(ctx)
+	tenantID, err := middleware.WriteTenantID(ctx)
+	if err != nil {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "missing_tenant", "message": "Contexto de empresa inválido"})
+	}
+	if h.db != nil {
+		quotaSvc := saas.NewQuotaService(h.db)
+		if err := quotaSvc.CheckPackageQuota(ctx.Context(), tenantID, 1); err != nil {
+			return ctx.Status(fiber.StatusPaymentRequired).JSON(fiber.Map{"error": "quota_exceeded", "message": err.Error()})
+		}
+	}
 
 	input := usepackages.CreatePackageInput{
+		TenantID:             tenantID,
 		NumPackage:           req.NumPackage,
 		DescriptionContent:   req.DescriptionContent,
 		Weight:               req.Weight,
@@ -121,7 +133,7 @@ func (h *PackageHandler) createSinglePackage(ctx fiber.Ctx, req CreatePackageReq
 		SenderDocument:       senderDoc,
 	}
 
-	output, err := h.createUC.Execute(ctx.Context(), input)
+	output, err := h.createUC.Execute(middleware.RequestContext(ctx), input)
 	if err != nil {
 		return h.handleErrorCreate(ctx, err)
 	}
@@ -136,10 +148,21 @@ func (h *PackageHandler) createSinglePackage(ctx fiber.Ctx, req CreatePackageReq
 func (h *PackageHandler) createMultiplePackages(ctx fiber.Ctx, requests []CreatePackageRequest) error {
 	senderDoc, _ := ctx.Locals("sender_document").(string)
 	senderID := middleware.GetSenderID(ctx)
+	tenantID, err := middleware.WriteTenantID(ctx)
+	if err != nil {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "missing_tenant", "message": "Contexto de empresa inválido"})
+	}
+	if h.db != nil {
+		quotaSvc := saas.NewQuotaService(h.db)
+		if err := quotaSvc.CheckPackageQuota(ctx.Context(), tenantID, len(requests)); err != nil {
+			return ctx.Status(fiber.StatusPaymentRequired).JSON(fiber.Map{"error": "quota_exceeded", "message": err.Error()})
+		}
+	}
 
 	inputs := make([]usepackages.CreatePackageInput, len(requests))
 	for i, req := range requests {
 		inputs[i] = usepackages.CreatePackageInput{
+			TenantID:             tenantID,
 			NumPackage:           req.NumPackage,
 			DescriptionContent:   req.DescriptionContent,
 			Weight:               req.Weight,
@@ -156,7 +179,7 @@ func (h *PackageHandler) createMultiplePackages(ctx fiber.Ctx, requests []Create
 		}
 	}
 
-	outputs, err := h.createUC.ExecuteBulk(ctx.Context(), inputs)
+	outputs, err := h.createUC.ExecuteBulk(middleware.RequestContext(ctx), inputs)
 	if err != nil {
 		return h.handleErrorCreate(ctx, err)
 	}
@@ -190,14 +213,16 @@ func (h *PackageHandler) UpdatePackage(ctx fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_request", "message": "Cuerpo inválido"})
 	}
 
+	tid, isGlobal := middleware.FilterTenantID(ctx)
 	var pkgID, senderID, addrID, comID uint
 	var status string
 	var currentWeight sql.NullFloat64
 	var currentFragile bool
 	err := h.db.QueryRow(`
 		SELECT id, idsender, idaddresspackage, idcomercialinformation, status, weight, is_fragile
-		FROM packages WHERE numpackage = $1
-	`, numPackage).Scan(&pkgID, &senderID, &addrID, &comID, &status, &currentWeight, &currentFragile)
+		FROM packages
+		WHERE numpackage = $1 AND ($2::boolean = true OR tenant_id = $3)
+	`, numPackage, isGlobal, tid).Scan(&pkgID, &senderID, &addrID, &comID, &status, &currentWeight, &currentFragile)
 	if err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "package_not_found", "message": "Paquete no encontrado"})
 	}
@@ -311,6 +336,7 @@ func (h *PackageHandler) UpdatePackagePayment(ctx fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_request"})
 	}
 
+	tid, isGlobal := middleware.FilterTenantID(ctx)
 	res, err := h.db.Exec(`
 		UPDATE comercialinformations c
 		SET is_paid = $1,
@@ -319,7 +345,8 @@ func (h *PackageHandler) UpdatePackagePayment(ctx fiber.Ctx) error {
 		    paid_at = CASE WHEN $1 THEN CURRENT_TIMESTAMP ELSE NULL END
 		FROM packages p
 		WHERE p.idcomercialinformation = c.id AND p.id = $4
-	`, req.IsPaid, req.PaymentReference, req.PaymentGateway, id)
+		  AND ($5::boolean = true OR p.tenant_id = $6)
+	`, req.IsPaid, req.PaymentReference, req.PaymentGateway, id, isGlobal, tid)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "update_failed"})
 	}
@@ -343,7 +370,7 @@ func (h *PackageHandler) DeletePackage(ctx fiber.Ctx) error {
 	}
 
 	senderID := middleware.GetSenderID(ctx)
-	if err := h.cancelleUC.ExecuteForSender(ctx.Context(), numPackage, senderID); err != nil {
+	if err := h.cancelleUC.ExecuteForSender(middleware.RequestContext(ctx), numPackage, senderID); err != nil {
 		return h.handleErrorCancel(ctx, err)
 	}
 
@@ -368,7 +395,7 @@ func (h *PackageHandler) ConsultPackageByNumPackage(ctx fiber.Ctx) error {
 	}
 
 	response, err := h.consultUC.Execute(usepackages.CheckAccessInput{
-		Ctx:        ctx.Context(),
+		Ctx:        middleware.RequestContext(ctx),
 		NumPackage: &numPackage,
 		AuthType:   "api_key",
 		SenderID:   &senderID,
@@ -395,7 +422,7 @@ func (h *PackageHandler) ConsultPackageByID(ctx fiber.Ctx) error {
 	senderID := middleware.GetSenderID(ctx)
 
 	input := usepackages.CheckAccessInput{
-		Ctx:       ctx.Context(),
+		Ctx:       middleware.RequestContext(ctx),
 		PackageID: &packageID,
 		AuthType:  "jwt",
 		UserRole:  userRole,
@@ -427,7 +454,7 @@ func (h *PackageHandler) ListPackages(ctx fiber.Ctx) error {
 	}
 
 	input := usepackages.ListPackagesInput{
-		Ctx:      ctx.Context(),
+		Ctx:      middleware.RequestContext(ctx),
 		Limit:    params.Limit,
 		Offset:   params.Offset,
 		AuthType: authType,
@@ -448,15 +475,16 @@ func (h *PackageHandler) ListPackages(ctx fiber.Ctx) error {
 		packages = []*usepackages.ResponsePackage{}
 	}
 
-	// Query true total count when DB handle is available
+	// Query true total count strictly scoped by tenant (or global for superadmin)
 	if h.db != nil {
+		tid, isGlobal := middleware.FilterTenantID(ctx)
 		var realTotal int64
 		if authType == "api_key" && senderID > 0 {
-			if err := h.db.QueryRow(`SELECT COUNT(*) FROM packages WHERE idsender = $1`, senderID).Scan(&realTotal); err == nil {
+			if err := h.db.QueryRow(`SELECT COUNT(*) FROM packages WHERE idsender = $1 AND ($2::boolean = true OR tenant_id = $3)`, senderID, isGlobal, tid).Scan(&realTotal); err == nil {
 				total = realTotal
 			}
 		} else {
-			if err := h.db.QueryRow(`SELECT COUNT(*) FROM packages`).Scan(&realTotal); err == nil {
+			if err := h.db.QueryRow(`SELECT COUNT(*) FROM packages WHERE ($1::boolean = true OR tenant_id = $2)`, isGlobal, tid).Scan(&realTotal); err == nil {
 				total = realTotal
 			}
 		}
@@ -469,7 +497,7 @@ func (h *PackageHandler) ListPackagesToCreateOrder(ctx fiber.Ctx) error {
 	params := utils.GetPaginationParams(ctx)
 
 	packages, total, err := h.listPkgToCreateOrderUC.Execute(usepackages.ListPackagesToCreateOrderInput{
-		Ctx:    ctx.Context(),
+		Ctx:    middleware.RequestContext(ctx),
 		Limit:  params.Limit,
 		Offset: params.Offset,
 	})

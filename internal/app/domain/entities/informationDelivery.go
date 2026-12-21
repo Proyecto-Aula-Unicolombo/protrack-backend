@@ -4,6 +4,7 @@ import "time"
 
 type InformationDelivery struct {
 	ID                 uint
+	TenantID           uint
 	Observation        *string
 	SignatureReceived  *string
 	PhotoDelivery      string

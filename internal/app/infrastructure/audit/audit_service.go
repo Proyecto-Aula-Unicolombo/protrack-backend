@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -36,9 +37,10 @@ func (s *AuditService) Log(c fiber.Ctx, action, entityType, entityID string, met
 	if s == nil || s.db == nil {
 		return
 	}
-	tenantID := uint(1)
-	if tid, ok := c.Locals("tenant_id").(uint); ok && tid > 0 {
-		tenantID = tid
+	tid, ok := c.Locals("tenant_id").(uint)
+	if !ok || tid == 0 {
+		log.Printf("[AUDIT] skipped log (%s %s:%s): missing tenant_id", action, entityType, entityID)
+		return
 	}
 
 	actorType := "system"
@@ -68,13 +70,52 @@ func (s *AuditService) Log(c fiber.Ctx, action, entityType, entityID string, met
 	_, err = s.db.Exec(`
 		INSERT INTO audit_logs (tenant_id, actor_type, actor_id, actor_role, action, entity_type, entity_id, ip_address, user_agent, metadata)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-	`, tenantID, actorType, actorID, actorRole, action, entityType, entityID, c.IP(), c.Get("User-Agent"), metaJSON)
+	`, tid, actorType, actorID, actorRole, action, entityType, entityID, c.IP(), c.Get("User-Agent"), metaJSON)
 	if err != nil {
 		log.Printf("[AUDIT] failed writing log (%s %s:%s): %v", action, entityType, entityID, err)
 	}
 }
 
-func (s *AuditService) List(tenantID uint, entityType, action string, limit, offset int) ([]AuditLogEntry, int64, error) {
+// Middleware automatically records mutating authenticated API requests for RN-35 compliance.
+func (s *AuditService) Middleware() fiber.Handler {
+	return func(c fiber.Ctx) error {
+		err := c.Next()
+		method := c.Method()
+		if method == fiber.MethodGet || method == fiber.MethodHead || method == fiber.MethodOptions {
+			return err
+		}
+		path := c.Path()
+		// Skip high-frequency GPS telemetry pings to avoid flooding audit_logs
+		if strings.HasPrefix(path, "/api/v1/tracks") || strings.HasPrefix(path, "/api/v1/stops/register") {
+			return err
+		}
+		status := c.Response().StatusCode()
+		if status >= 200 && status < 400 {
+			entityType := extractEntityType(path)
+			entityID := c.Params("id")
+			if entityID == "" {
+				entityID = c.Params("numPackage")
+			}
+			s.Log(c, method+" "+path, entityType, entityID, map[string]interface{}{
+				"status_code": status,
+				"method":      method,
+			})
+		}
+		return err
+	}
+}
+
+func extractEntityType(path string) string {
+	trimmed := strings.TrimPrefix(path, "/api/v1/")
+	trimmed = strings.TrimPrefix(trimmed, "/external/api/v1/")
+	parts := strings.Split(strings.Trim(trimmed, "/"), "/")
+	if len(parts) > 0 && parts[0] != "" {
+		return parts[0]
+	}
+	return "api"
+}
+
+func (s *AuditService) List(tenantID uint, isGlobal bool, entityType, action string, limit, offset int) ([]AuditLogEntry, int64, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -85,10 +126,10 @@ func (s *AuditService) List(tenantID uint, entityType, action string, limit, off
 	var total int64
 	err := s.db.QueryRow(`
 		SELECT COUNT(*) FROM audit_logs
-		WHERE tenant_id = $1
-		  AND ($2 = '' OR entity_type = $2)
-		  AND ($3 = '' OR action ILIKE '%' || $3 || '%')
-	`, tenantID, entityType, action).Scan(&total)
+		WHERE ($1::boolean = true OR tenant_id = $2)
+		  AND ($3 = '' OR entity_type = $3)
+		  AND ($4 = '' OR action ILIKE '%' || $4 || '%')
+	`, isGlobal, tenantID, entityType, action).Scan(&total)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -97,12 +138,12 @@ func (s *AuditService) List(tenantID uint, entityType, action string, limit, off
 		SELECT id, tenant_id, actor_type, actor_id, COALESCE(actor_role, ''), action, entity_type, COALESCE(entity_id, ''),
 		       COALESCE(ip_address, ''), COALESCE(user_agent, ''), metadata, created_at
 		FROM audit_logs
-		WHERE tenant_id = $1
-		  AND ($2 = '' OR entity_type = $2)
-		  AND ($3 = '' OR action ILIKE '%' || $3 || '%')
+		WHERE ($1::boolean = true OR tenant_id = $2)
+		  AND ($3 = '' OR entity_type = $3)
+		  AND ($4 = '' OR action ILIKE '%' || $4 || '%')
 		ORDER BY created_at DESC, id DESC
-		LIMIT $4 OFFSET $5
-	`, tenantID, entityType, action, limit, offset)
+		LIMIT $5 OFFSET $6
+	`, isGlobal, tenantID, entityType, action, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}

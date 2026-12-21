@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"protrack-backend/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/tenantctx"
 )
 
 var (
@@ -16,18 +17,30 @@ type CheckAccessInput struct {
 	NumPackage *string
 	PackageID  *uint
 	AuthType   string `json:"-"` // "jwt" o "api_key"
-	UserRole   string `json:"-"` // "coordinator", "driver"
+	UserRole   string `json:"-"` // "superadmin", "admin", "coord", "driver", "sender"
 	SenderID   *uint  `json:"-"` // ID del sender (para filtrar)
-
 }
 
-// checkAccess verifica si el usuario/sender tiene acceso al paquete
+// CheckAccess enforces tenant isolation for ALL callers (superadmin sees all)
+// and sender ownership for B2B senders / API keys.
 func CheckAccess(pkg *entities.Package, input CheckAccessInput) error {
+	if scope, ok := tenantctx.FromContext(input.Ctx); ok {
+		if !scope.CanAccessTenant(pkg.TenantID) {
+			return ErrAccessDenied
+		}
+		if scope.Role == "sender" && scope.SenderID != nil && pkg.SenderID != *scope.SenderID {
+			return ErrAccessDenied
+		}
+	}
+
 	switch input.AuthType {
 	case "api_key":
 		return checkAPIKeyAccess(pkg, input)
 
 	case "jwt":
+		if _, ok := tenantctx.FromContext(input.Ctx); !ok && input.UserRole != "superadmin" {
+			return ErrAccessDenied
+		}
 		return nil
 
 	default:

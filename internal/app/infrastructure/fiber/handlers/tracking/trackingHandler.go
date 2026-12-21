@@ -108,6 +108,28 @@ func (h *TrackingHandler) TrackPackageByID(ctx fiber.Ctx) error {
 	}
 
 	if h.db != nil {
+		var pkgTenant, pkgSender uint
+		var orderDriver sql.NullInt64
+		if err := h.db.QueryRowContext(ctx.Context(), `
+			SELECT p.tenant_id, p.idsender, o.iddriver
+			FROM packages p LEFT JOIN orders o ON o.id = p.idorder
+			WHERE p.id = $1
+		`, packageID).Scan(&pkgTenant, &pkgSender, &orderDriver); err != nil {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "package_not_found", "message": "Paquete no encontrado"})
+		}
+		if !middleware.GetScope(ctx).CanAccessTenant(pkgTenant) {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "package_not_found", "message": "Paquete no encontrado"})
+		}
+		if middleware.GetUserRole(ctx) == "sender" && middleware.GetSenderID(ctx) != pkgSender {
+			return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden", "message": "Solo puedes rastrear tus propios paquetes"})
+		}
+		if middleware.GetUserRole(ctx) == "driver" {
+			did := middleware.GetDriverID(ctx)
+			if did == nil || !orderDriver.Valid || uint(orderDriver.Int64) != *did {
+				return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden", "message": "Solo puedes rastrear paquetes de tus órdenes"})
+			}
+		}
+
 		data, err := h.buildRichPublicTracking(ctx, "", uint(packageID))
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -402,9 +424,10 @@ func (h *TrackingHandler) RegisterStop(ctx fiber.Ctx) error {
 	}
 
 	var evidenceURL *string
+	callerTenantID := middleware.GetTenantID(ctx)
 	if req.Evidence != nil && strings.TrimSpace(*req.Evidence) != "" {
 		if h.storageSvc != nil {
-			if obj, err := h.storageSvc.SaveMedia(*req.Evidence, "stops"); err == nil {
+			if obj, err := h.storageSvc.SaveMediaForTenant(callerTenantID, *req.Evidence, "stops"); err == nil {
 				evidenceURL = &obj.URL
 			}
 		} else {
@@ -422,12 +445,15 @@ func (h *TrackingHandler) RegisterStop(ctx fiber.Ctx) error {
 	var tenantID uint
 	var driverID sql.NullInt64
 	if err := tx.QueryRowContext(ctx.Context(), `
-		SELECT status, COALESCE(tenant_id, 1), iddriver FROM orders WHERE id = $1
+		SELECT status, tenant_id, iddriver FROM orders WHERE id = $1
 	`, req.OrderID).Scan(&orderStatus, &tenantID, &driverID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "order_not_found", "message": "Orden no encontrada"})
 		}
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "db_error"})
+	}
+	if !middleware.GetScope(ctx).CanAccessTenant(tenantID) {
+		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "order_not_found", "message": "Orden no encontrada"})
 	}
 
 	if middleware.GetUserRole(ctx) == "driver" {
@@ -447,19 +473,19 @@ func (h *TrackingHandler) RegisterStop(ctx fiber.Ctx) error {
 
 	var stopID uint
 	err = tx.QueryRowContext(ctx.Context(), `
-		INSERT INTO deliverystops (stoplocation, typestop, timestamp, description, evidence, priority, idorder, idpackage)
-		VALUES (ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3, CURRENT_TIMESTAMP, $4, $5, $6, $7, $8)
+		INSERT INTO deliverystops (tenant_id, stoplocation, typestop, timestamp, description, evidence, priority, idorder, idpackage)
+		VALUES ($1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography, $4, CURRENT_TIMESTAMP, $5, $6, $7, $8, $9)
 		RETURNING id
-	`, req.Longitude, req.Latitude, req.TypeStop, req.Description, evidenceURL, priority, req.OrderID, req.PackageID).Scan(&stopID)
+	`, tenantID, req.Longitude, req.Latitude, req.TypeStop, req.Description, evidenceURL, priority, req.OrderID, req.PackageID).Scan(&stopID)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "stop_insert_failed"})
 	}
 
 	// Mirror track point
 	_, _ = tx.ExecContext(ctx.Context(), `
-		INSERT INTO tracks (timestamp, recorded_at, location, idorder)
-		VALUES (CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)
-	`, req.Longitude, req.Latitude, req.OrderID)
+		INSERT INTO tracks (tenant_id, timestamp, recorded_at, location, idorder)
+		VALUES ($1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography, $4)
+	`, tenantID, req.Longitude, req.Latitude, req.OrderID)
 
 	// If stop is an Incident, also insert into unified incidents table
 	if req.TypeStop == states.StopIncident {
@@ -509,7 +535,7 @@ func (h *TrackingHandler) RegisterStop(ctx fiber.Ctx) error {
 
 // ListIncidents queries the native unified incidents table (Horizon 1) with real status filtering & counts.
 func (h *TrackingHandler) ListIncidents(ctx fiber.Ctx) error {
-	tenantID := middleware.GetTenantID(ctx)
+	tenantID, isGlobal := middleware.FilterTenantID(ctx)
 	statusParam := strings.ToLower(strings.TrimSpace(ctx.Query("status")))
 	switch statusParam {
 	case "abierto":
@@ -560,9 +586,9 @@ func (h *TrackingHandler) ListIncidents(ctx fiber.Ctx) error {
 			COUNT(*) FILTER (WHERE status = 'en_progreso'),
 			COUNT(*) FILTER (WHERE status = 'cerrado')
 		FROM incidents
-		WHERE tenant_id = $1
-		  AND ($2 = 0 OR iddriver = $2)
-	`, tenantID, driverID).Scan(&totalAll, &openCount, &inProgCount, &closedCount)
+		WHERE ($1::boolean = true OR tenant_id = $2)
+		  AND ($3 = 0 OR iddriver = $3)
+	`, isGlobal, tenantID, driverID).Scan(&totalAll, &openCount, &inProgCount, &closedCount)
 
 	rows, err := h.db.QueryContext(ctx.Context(), `
 		SELECT
@@ -576,15 +602,15 @@ func (h *TrackingHandler) ListIncidents(ctx fiber.Ctx) error {
 		LEFT JOIN packages p ON p.id = i.idpackage
 		LEFT JOIN drivers d ON d.id = i.iddriver
 		LEFT JOIN users u ON u.id = d.iduser
-		WHERE i.tenant_id = $1
-		  AND ($2 = '' OR i.status = $2)
-		  AND ($3 = '' OR i.category = $3)
-		  AND ($4 = 0 OR i.iddriver = $4)
-		  AND ($5 = 0 OR i.idorder = $5)
-		  AND ($6 = '' OR i.description ILIKE '%' || $6 || '%' OR COALESCE(p.numpackage, '') ILIKE '%' || $6 || '%' OR COALESCE(u.name || ' ' || u.lastname, '') ILIKE '%' || $6 || '%')
+		WHERE ($1::boolean = true OR i.tenant_id = $2)
+		  AND ($3 = '' OR i.status = $3)
+		  AND ($4 = '' OR i.category = $4)
+		  AND ($5 = 0 OR i.iddriver = $5)
+		  AND ($6 = 0 OR i.idorder = $6)
+		  AND ($7 = '' OR i.description ILIKE '%' || $7 || '%' OR COALESCE(p.numpackage, '') ILIKE '%' || $7 || '%' OR COALESCE(u.name || ' ' || u.lastname, '') ILIKE '%' || $7 || '%')
 		ORDER BY i.created_at DESC, i.id DESC
-		LIMIT $7 OFFSET $8
-	`, tenantID, statusParam, category, driverID, orderID, search, limit, offset)
+		LIMIT $8 OFFSET $9
+	`, isGlobal, tenantID, statusParam, category, driverID, orderID, search, limit, offset)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "db_error", "message": "Error listando incidentes"})
 	}
@@ -669,6 +695,8 @@ func (h *TrackingHandler) GetIncidentByID(ctx fiber.Ctx) error {
 		resolvedAt                                        sql.NullTime
 		createdAt, updatedAt                              time.Time
 	)
+	tid, isGlobal := middleware.FilterTenantID(ctx)
+	var incidentDriver sql.NullInt64
 	err = h.db.QueryRowContext(ctx.Context(), `
 		SELECT
 			i.idorder, i.idpackage, COALESCE(p.numpackage, ''),
@@ -681,12 +709,19 @@ func (h *TrackingHandler) GetIncidentByID(ctx fiber.Ctx) error {
 		LEFT JOIN packages p ON p.id = i.idpackage
 		LEFT JOIN drivers d ON d.id = i.iddriver
 		LEFT JOIN users u ON u.id = d.iduser
-		WHERE i.id = $1 AND i.tenant_id = $2
-	`, id, middleware.GetTenantID(ctx)).Scan(
+		WHERE i.id = $1 AND ($2::boolean = true OR i.tenant_id = $3)
+	`, id, isGlobal, tid).Scan(
 		&oid, &pid, &numPkg, &did, &driverName,
 		&cat, &sev, &st, &desc, &ev, &ehash, &lat, &lng,
 		&resNotes, &resolvedAt, &createdAt, &updatedAt,
 	)
+	incidentDriver = did
+	if middleware.GetUserRole(ctx) == "driver" {
+		callerDid := middleware.GetDriverID(ctx)
+		if callerDid == nil || !incidentDriver.Valid || uint(incidentDriver.Int64) != *callerDid {
+			return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden", "message": "Solo puedes ver tus propios incidentes"})
+		}
+	}
 	if err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not_found", "message": "Incidente no encontrado"})
 	}
@@ -750,7 +785,9 @@ func (h *TrackingHandler) UpdateIncidentStatus(ctx fiber.Ctx) error {
 	}
 
 	userID := middleware.GetUserID(ctx)
+	tid, isGlobal := middleware.FilterTenantID(ctx)
 	var pkgID sql.NullInt64
+	var incTenantID uint
 	err = h.db.QueryRowContext(ctx.Context(), `
 		UPDATE incidents
 		SET status = $1::text,
@@ -758,9 +795,9 @@ func (h *TrackingHandler) UpdateIncidentStatus(ctx fiber.Ctx) error {
 		    resolved_by = CASE WHEN $1::text = 'cerrado' THEN $3::bigint ELSE resolved_by END,
 		    resolved_at = CASE WHEN $1::text = 'cerrado' THEN CURRENT_TIMESTAMP ELSE NULL END,
 		    updated_at = CURRENT_TIMESTAMP
-		WHERE id = $4 AND tenant_id = $5
-		RETURNING idpackage
-	`, statusCode, req.ResolutionNotes, userID, id, middleware.GetTenantID(ctx)).Scan(&pkgID)
+		WHERE id = $4 AND ($5::boolean = true OR tenant_id = $6)
+		RETURNING idpackage, tenant_id
+	`, statusCode, req.ResolutionNotes, userID, id, isGlobal, tid).Scan(&pkgID, &incTenantID)
 	if err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not_found", "message": "Incidente no encontrado"})
 	}
@@ -770,8 +807,8 @@ func (h *TrackingHandler) UpdateIncidentStatus(ctx fiber.Ctx) error {
 		ps := strings.ToLower(strings.TrimSpace(*req.PackageStatus))
 		if ps == "en camino" || ps == "pendiente" || ps == "cancelado" {
 			_, _ = h.db.ExecContext(ctx.Context(), `
-				UPDATE packages SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND status = 'incidente'
-			`, ps, pkgID.Int64)
+				UPDATE packages SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND tenant_id = $3 AND status = 'incidente'
+			`, ps, pkgID.Int64, incTenantID)
 		}
 	}
 
@@ -784,7 +821,7 @@ func (h *TrackingHandler) UpdateIncidentStatus(ctx fiber.Ctx) error {
 }
 
 func (h *TrackingHandler) ListActiveOrders(ctx fiber.Ctx) error {
-	tenantID := middleware.GetTenantID(ctx)
+	tenantID, isGlobal := middleware.FilterTenantID(ctx)
 	rows, err := h.db.QueryContext(ctx.Context(), `
 		SELECT
 			o.id, o.status, o.typeservice, o.create_at, o.assigned_at,
@@ -805,9 +842,9 @@ func (h *TrackingHandler) ListActiveOrders(ctx fiber.Ctx) error {
 			ORDER BY recorded_at DESC
 			LIMIT 1
 		) t ON true
-		WHERE o.tenant_id = $1 AND o.status IN ('asignada', 'en camino', 'incidente')
+		WHERE ($1::boolean = true OR o.tenant_id = $2) AND o.status IN ('asignada', 'en camino', 'incidente')
 		ORDER BY o.id DESC
-	`, tenantID)
+	`, isGlobal, tenantID)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "db_error"})
 	}

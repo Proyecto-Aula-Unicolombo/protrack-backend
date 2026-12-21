@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"protrack-backend/internal/app/domain/entities"
+	"protrack-backend/internal/app/domain/tenantctx"
 )
 
 var (
@@ -22,7 +23,7 @@ func NewUserRepositoryPostgres(db *sql.DB) *UserRepositoryPostgres {
 func (r *UserRepositoryPostgres) CreateUserTx(tx *sql.Tx, user *entities.User) error {
 	tenantID := user.TenantID
 	if tenantID == 0 {
-		tenantID = 1
+		return tenantctx.ErrMissingTenantContext
 	}
 	query := `
 		INSERT INTO users (tenant_id, name, lastname, email, password, role)
@@ -44,7 +45,7 @@ func (r *UserRepositoryPostgres) CreateUserTx(tx *sql.Tx, user *entities.User) e
 
 func (r *UserRepositoryPostgres) GetUserByID(id uint) (*entities.User, error) {
 	var user entities.User
-	query := `SELECT id, COALESCE(tenant_id, 1), name, lastname, email, password, role, COALESCE(is_active, true) FROM users WHERE id = $1`
+	query := `SELECT id, tenant_id, name, lastname, email, password, role, COALESCE(is_active, true) FROM users WHERE id = $1`
 
 	err := r.db.QueryRow(query, id).Scan(
 		&user.ID,
@@ -69,7 +70,7 @@ func (r *UserRepositoryPostgres) GetUserByID(id uint) (*entities.User, error) {
 
 func (r *UserRepositoryPostgres) GetUserByEmail(email string) (*entities.User, error) {
 	var user entities.User
-	query := `SELECT id, COALESCE(tenant_id, 1), name, lastname, email, password, role, COALESCE(is_active, true) FROM users WHERE email = $1`
+	query := `SELECT id, tenant_id, name, lastname, email, password, role, COALESCE(is_active, true) FROM users WHERE LOWER(email) = LOWER($1)`
 
 	err := r.db.QueryRow(query, email).Scan(
 		&user.ID,
@@ -93,9 +94,19 @@ func (r *UserRepositoryPostgres) GetUserByEmail(email string) (*entities.User, e
 }
 
 func (r *UserRepositoryPostgres) ListUsers(limit, offset int, nameOrLastname, role string) ([]*entities.User, error) {
-	query := `SELECT id, COALESCE(tenant_id, 1), name, lastname, email, role, COALESCE(is_active, true) FROM users WHERE 1=1`
+	return r.ListUsersScoped(0, true, limit, offset, nameOrLastname, role)
+}
+
+func (r *UserRepositoryPostgres) ListUsersScoped(tenantID uint, isGlobal bool, limit, offset int, nameOrLastname, role string) ([]*entities.User, error) {
+	query := `SELECT id, tenant_id, name, lastname, email, role, COALESCE(is_active, true) FROM users WHERE 1=1`
 	args := []interface{}{}
 	argPosition := 1
+
+	if !isGlobal {
+		query += fmt.Sprintf(" AND tenant_id = $%d", argPosition)
+		args = append(args, tenantID)
+		argPosition++
+	}
 
 	if nameOrLastname != "" {
 		query += fmt.Sprintf(" AND (name ILIKE $%d OR lastname ILIKE $%d OR email ILIKE $%d)", argPosition, argPosition, argPosition)
@@ -130,9 +141,13 @@ func (r *UserRepositoryPostgres) ListUsers(limit, offset int, nameOrLastname, ro
 }
 
 func (r *UserRepositoryPostgres) GetAllUsers() ([]*entities.User, error) {
-	query := `SELECT id, COALESCE(tenant_id, 1), name, lastname, email, role, COALESCE(is_active, true) FROM users ORDER BY id DESC`
+	return r.GetAllUsersScoped(0, true)
+}
 
-	rows, err := r.db.Query(query)
+func (r *UserRepositoryPostgres) GetAllUsersScoped(tenantID uint, isGlobal bool) ([]*entities.User, error) {
+	query := `SELECT id, tenant_id, name, lastname, email, role, COALESCE(is_active, true) FROM users WHERE ($1::boolean = true OR tenant_id = $2) ORDER BY id DESC`
+
+	rows, err := r.db.Query(query, isGlobal, tenantID)
 	if err != nil {
 		return nil, fmt.Errorf("error getting all users: %w", err)
 	}
@@ -199,9 +214,19 @@ func (r *UserRepositoryPostgres) UpdateUser(tx *sql.Tx, user *entities.User) err
 }
 
 func (r *UserRepositoryPostgres) CountUsers(nameOrLastname, role string) (int64, error) {
+	return r.CountUsersScoped(0, true, nameOrLastname, role)
+}
+
+func (r *UserRepositoryPostgres) CountUsersScoped(tenantID uint, isGlobal bool, nameOrLastname, role string) (int64, error) {
 	query := `SELECT COUNT(*) FROM users WHERE 1=1`
 	args := []interface{}{}
 	argPosition := 1
+
+	if !isGlobal {
+		query += fmt.Sprintf(" AND tenant_id = $%d", argPosition)
+		args = append(args, tenantID)
+		argPosition++
+	}
 
 	if nameOrLastname != "" {
 		query += fmt.Sprintf(" AND (name ILIKE $%d OR lastname ILIKE $%d OR email ILIKE $%d)", argPosition, argPosition, argPosition)

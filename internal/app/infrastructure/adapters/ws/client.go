@@ -27,9 +27,10 @@ type Client struct {
 	closed          bool
 	mu              sync.RWMutex
 	authenticated   bool
-	role            string // verified server-side: "superadmin", "admin", "coord", "driver", "client"
+	role            string // verified server-side: "superadmin", "admin", "coord", "driver", "sender", "client"
 	tenantID        uint
 	userID          uint
+	driverID        *uint
 	allowedOrderIDs map[uint]struct{} // enforced for "client" role
 	orderIDs        map[uint]struct{} // active subscriptions
 }
@@ -51,6 +52,7 @@ func (c *Client) applyVerifiedClaims(claims *auth.UserClaims) {
 	c.role = claims.Role
 	c.tenantID = claims.TenantID
 	c.userID = claims.UserID
+	c.driverID = claims.DriverID
 	if claims.OrderID != nil && *claims.OrderID > 0 {
 		c.allowedOrderIDs[*claims.OrderID] = struct{}{}
 		c.orderIDs[*claims.OrderID] = struct{}{}
@@ -63,17 +65,21 @@ func (c *Client) getRole() string {
 	return c.role
 }
 
+// canReceiveOrder fails closed on missing tenantID (only superadmin bypasses).
 func (c *Client) canReceiveOrder(orderID uint, tenantID uint) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if !c.authenticated {
 		return false
 	}
-	if tenantID > 0 && c.tenantID > 0 && c.role != "superadmin" && c.tenantID != tenantID {
+	if c.role == "superadmin" {
+		return true
+	}
+	if tenantID == 0 || c.tenantID == 0 || c.tenantID != tenantID {
 		return false
 	}
 	switch c.role {
-	case "superadmin", "admin", "coord":
+	case "admin", "coord":
 		return true
 	case "client":
 		_, allowed := c.allowedOrderIDs[orderID]
@@ -85,6 +91,21 @@ func (c *Client) canReceiveOrder(orderID uint, tenantID uint) bool {
 	default:
 		return false
 	}
+}
+
+func (c *Client) canReceiveRoleInTenant(role string, tenantID uint) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.authenticated {
+		return false
+	}
+	if c.role == "superadmin" && role == "superadmin" {
+		return true
+	}
+	if tenantID == 0 || c.tenantID == 0 || c.tenantID != tenantID {
+		return false
+	}
+	return c.role == role
 }
 
 func (c *Client) enqueue(data []byte) bool {
@@ -176,10 +197,10 @@ func (c *Client) ReadPump() {
 			// Authenticate if token provided in message
 			if clientMsg.Token != "" && c.hub.jwtService != nil {
 				claims, err := c.hub.jwtService.ValidateToken(clientMsg.Token)
-				if err != nil {
+				if err != nil || !c.hub.isTokenAllowed(claims) {
 					resp, _ := json.Marshal(WebSocketMessage{
 						Type:    "error",
-						Payload: map[string]string{"message": "Invalid or expired token"},
+						Payload: map[string]string{"message": "Invalid, expired or disallowed token"},
 					})
 					c.enqueue(resp)
 					continue
@@ -187,9 +208,11 @@ func (c *Client) ReadPump() {
 				c.applyVerifiedClaims(claims)
 			}
 
-			c.mu.Lock()
-			if !c.authenticated {
-				c.mu.Unlock()
+			c.mu.RLock()
+			isAuth := c.authenticated
+			role := c.role
+			c.mu.RUnlock()
+			if !isAuth {
 				resp, _ := json.Marshal(WebSocketMessage{
 					Type:    "error",
 					Payload: map[string]string{"message": "Authentication required before subscribing"},
@@ -198,26 +221,36 @@ func (c *Client) ReadPump() {
 				continue
 			}
 
-			// Never allow client message to escalate role; only update allowed order subscriptions
+			// Verify order ownership/tenant before adding subscriptions
+			var denied []uint
 			if len(clientMsg.OrderIDs) > 0 {
-				if c.role == "client" {
-					for _, oid := range clientMsg.OrderIDs {
-						if _, allowed := c.allowedOrderIDs[oid]; allowed {
-							c.orderIDs[oid] = struct{}{}
+				allowedList := make([]uint, 0, len(clientMsg.OrderIDs))
+				for _, oid := range clientMsg.OrderIDs {
+					if role == "client" {
+						c.mu.RLock()
+						_, allowed := c.allowedOrderIDs[oid]
+						c.mu.RUnlock()
+						if allowed {
+							allowedList = append(allowedList, oid)
+						} else {
+							denied = append(denied, oid)
 						}
-					}
-				} else {
-					for _, oid := range clientMsg.OrderIDs {
-						c.orderIDs[oid] = struct{}{}
+					} else if c.hub.canClientSubscribeOrder(c, oid) {
+						allowedList = append(allowedList, oid)
+					} else {
+						denied = append(denied, oid)
 					}
 				}
+				c.mu.Lock()
+				for _, oid := range allowedList {
+					c.orderIDs[oid] = struct{}{}
+				}
+				c.mu.Unlock()
 			}
-			role := c.role
-			c.mu.Unlock()
 
 			ack, _ := json.Marshal(WebSocketMessage{
 				Type:    "subscribed",
-				Payload: map[string]interface{}{"role": role},
+				Payload: map[string]interface{}{"role": role, "denied_order_ids": denied},
 			})
 			c.enqueue(ack)
 

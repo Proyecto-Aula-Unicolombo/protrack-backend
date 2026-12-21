@@ -88,6 +88,30 @@ func (s *StorageService) SignURLPtr(raw *string) *string {
 	return &signed
 }
 
+// SaveMediaForTenant prefixes object keys with tenants/{tenantID}/{folder}/... for strict storage isolation.
+func (s *StorageService) SaveMediaForTenant(tenantID uint, raw string, folder string) (*StoredObject, error) {
+	cleanFolder := strings.Trim(folder, "/")
+	if cleanFolder == "" {
+		cleanFolder = "general"
+	}
+	if tenantID > 0 {
+		cleanFolder = fmt.Sprintf("tenants/%d/%s", tenantID, cleanFolder)
+	}
+	return s.SaveMedia(raw, cleanFolder)
+}
+
+// SaveBytesForTenant stores raw bytes isolated under tenants/{tenantID}/{folder}/...
+func (s *StorageService) SaveBytesForTenant(tenantID uint, data []byte, folder, ext, contentType string) (*StoredObject, error) {
+	cleanFolder := strings.Trim(folder, "/")
+	if cleanFolder == "" {
+		cleanFolder = "general"
+	}
+	if tenantID > 0 {
+		cleanFolder = fmt.Sprintf("tenants/%d/%s", tenantID, cleanFolder)
+	}
+	return s.SaveBytes(data, cleanFolder, ext, contentType)
+}
+
 // SaveMedia accepts either an existing http(s)/relative URL (returns as-is with hash of URL)
 // or a raw/data-URI base64 payload, persists it to MinIO/S3 (or local disk), and returns URL + SHA-256 hash.
 func (s *StorageService) SaveMedia(raw string, folder string) (*StoredObject, error) {
@@ -219,6 +243,23 @@ func (s *StorageService) SaveBytes(data []byte, folder, ext, contentType string)
 
 func (s *StorageService) LocalDir() string {
 	return s.cfg.LocalDir
+}
+
+// ExtractTenantIDFromKey parses tenant ID from a key like "tenants/42/pod/file.jpg".
+func ExtractTenantIDFromKey(key string) (uint, bool) {
+	trimmed := strings.TrimLeft(key, "/")
+	if !strings.HasPrefix(trimmed, "tenants/") {
+		return 0, false
+	}
+	parts := strings.SplitN(trimmed, "/", 3)
+	if len(parts) < 2 {
+		return 0, false
+	}
+	var tid uint
+	if _, err := fmt.Sscanf(parts[1], "%d", &tid); err != nil || tid == 0 {
+		return 0, false
+	}
+	return tid, true
 }
 
 func (s *StorageService) ensureBucket() error {

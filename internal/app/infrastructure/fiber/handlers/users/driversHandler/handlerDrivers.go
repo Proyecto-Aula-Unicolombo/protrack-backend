@@ -1,8 +1,11 @@
 package drivershandler
 
 import (
+	"database/sql"
 	"errors"
 	"protrack-backend/internal/app/application/users/drivers"
+	"protrack-backend/internal/app/infrastructure/adapters"
+	"protrack-backend/internal/app/infrastructure/saas"
 	"protrack-backend/internal/middleware"
 	"protrack-backend/internal/utils"
 	"strconv"
@@ -30,6 +33,8 @@ type HandlerDrivers struct {
 	GetDriverByIdUseCase        *drivers.GetDriversByIdUseCase
 	UpdateStatusDriverUseCase   *drivers.UpdateStatusDriverUseCase
 	listDriverUnassignedUseCase *drivers.ListDriverUnassignedUseCase
+	driverRepo                  *adapters.DriverRepositoryAdapter
+	db                          *sql.DB
 }
 
 func NewHandlerDrivers(
@@ -38,14 +43,38 @@ func NewHandlerDrivers(
 	getDriverByIdUseCase *drivers.GetDriversByIdUseCase,
 	updateStatusDriverUseCase *drivers.UpdateStatusDriverUseCase,
 	listDriverUnassignedUseCase *drivers.ListDriverUnassignedUseCase,
+	extra ...interface{},
 ) *HandlerDrivers {
-	return &HandlerDrivers{
+	h := &HandlerDrivers{
 		createDriverUseCase:         createDriverUseCase,
 		ListDriversUseCase:          listDriversUseCase,
 		GetDriverByIdUseCase:        getDriverByIdUseCase,
 		UpdateStatusDriverUseCase:   updateStatusDriverUseCase,
 		listDriverUnassignedUseCase: listDriverUnassignedUseCase,
 	}
+	for _, dep := range extra {
+		switch d := dep.(type) {
+		case *adapters.DriverRepositoryAdapter:
+			h.driverRepo = d
+		case *sql.DB:
+			h.db = d
+		}
+	}
+	return h
+}
+
+func (h *HandlerDrivers) checkDriverTenant(ctx fiber.Ctx, driverID uint) (bool, error) {
+	if h.db == nil {
+		return true, nil
+	}
+	var targetTenant uint
+	if err := h.db.QueryRow(`SELECT tenant_id FROM drivers WHERE id = $1`, driverID).Scan(&targetTenant); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, drivers.ErrNotFound
+		}
+		return false, err
+	}
+	return middleware.GetScope(ctx).CanAccessTenant(targetTenant), nil
 }
 
 func (h *HandlerDrivers) CreateDriver(ctx fiber.Ctx) error {
@@ -57,7 +86,24 @@ func (h *HandlerDrivers) CreateDriver(ctx fiber.Ctx) error {
 		})
 	}
 
-	out, err := h.createDriverUseCase.Execute(ctx.Context(), drivers.CreateDriverInput{
+	tenantID, err := middleware.WriteTenantID(ctx)
+	if err != nil {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(ErrorResponse{
+			Error:   "missing_tenant",
+			Message: "Contexto de empresa inválido",
+		})
+	}
+	if h.db != nil {
+		if err := saas.NewQuotaService(h.db).CheckDriverQuota(ctx.Context(), tenantID); err != nil {
+			return ctx.Status(fiber.StatusPaymentRequired).JSON(ErrorResponse{
+				Error:   "quota_exceeded",
+				Message: err.Error(),
+			})
+		}
+	}
+
+	out, err := h.createDriverUseCase.Execute(middleware.RequestContext(ctx), drivers.CreateDriverInput{
+		TenantID:   tenantID,
 		Name:       req.Name,
 		LastName:   req.LastName,
 		Email:      req.Email,
@@ -81,6 +127,43 @@ func (h *HandlerDrivers) ListDrivers(ctx fiber.Ctx) error {
 	params := utils.GetPaginationParams(ctx)
 	nameORLastName := ctx.Query("name_or_lastname")
 
+	if h.driverRepo != nil {
+		tid, isGlobal := middleware.FilterTenantID(ctx)
+		list, err := h.driverRepo.ListDriversScoped(tid, isGlobal, params.Limit, params.Offset, nameORLastName)
+		if err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
+				Error:   "internal_error",
+				Message: "Error al listar conductores",
+			})
+		}
+		total, err := h.driverRepo.CountDriversScoped(tid, isGlobal, nameORLastName)
+		if err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
+				Error:   "internal_error",
+				Message: "Error al contar conductores",
+			})
+		}
+		out := make([]fiber.Map, 0, len(list))
+		for _, d := range list {
+			name, last := "", ""
+			if d.User != nil {
+				name = d.User.Name
+				last = d.User.LastName
+			}
+			out = append(out, fiber.Map{
+				"id":           d.ID,
+				"tenant_id":    d.TenantID,
+				"name":         name,
+				"last_name":    last,
+				"phone_number": d.PhoneNumber,
+				"num_licence":  d.LicenseNo,
+				"is_active":    d.IsActive,
+				"num_order":    d.NumOrder,
+			})
+		}
+		return ctx.JSON(utils.NewPaginationResponse(out, int(total), params.Page, params.Limit))
+	}
+
 	driversOutput, total, err := h.ListDriversUseCase.Execute(drivers.ListDriverInput{
 		Limit:          params.Limit,
 		Offset:         params.Offset,
@@ -92,11 +175,9 @@ func (h *HandlerDrivers) ListDrivers(ctx fiber.Ctx) error {
 			Message: "Error al listar conductores",
 		})
 	}
-
 	if driversOutput == nil {
 		driversOutput = []*drivers.ListDriverOutput{}
 	}
-
 	return ctx.JSON(utils.NewPaginationResponse(driversOutput, int(total), params.Page, params.Limit))
 }
 
@@ -109,7 +190,6 @@ func (h *HandlerDrivers) GetDriverByID(ctx fiber.Ctx) error {
 		})
 	}
 
-	// RN-05: Un conductor solo puede consultar su propio perfil de conductor
 	role := middleware.GetUserRole(ctx)
 	if role == "driver" {
 		did := middleware.GetDriverID(ctx)
@@ -121,17 +201,11 @@ func (h *HandlerDrivers) GetDriverByID(ctx fiber.Ctx) error {
 		}
 	}
 
-	driverOutput, err := h.GetDriverByIdUseCase.Execute(ctx.Context(), uint(id))
+	driverOutput, err := h.GetDriverByIdUseCase.Execute(middleware.RequestContext(ctx), uint(id))
 	if err != nil {
-		if errors.Is(err, drivers.ErrNotFound) {
-			return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{
-				Error:   "not_found",
-				Message: "Conductor no encontrado",
-			})
-		}
-		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
-			Error:   "internal_server_error",
-			Message: "No se pudo consultar el conductor",
+		return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{
+			Error:   "not_found",
+			Message: "Conductor no encontrado",
 		})
 	}
 
@@ -157,6 +231,14 @@ func (h *HandlerDrivers) UpdateStatusDriver(ctx fiber.Ctx) error {
 		})
 	}
 
+	allowed, err := h.checkDriverTenant(ctx, uint(id))
+	if err != nil {
+		return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{Error: "not_found", Message: "Conductor no encontrado"})
+	}
+	if !allowed {
+		return ctx.Status(fiber.StatusNotFound).JSON(ErrorResponse{Error: "not_found", Message: "Conductor no encontrado"})
+	}
+
 	if err := h.UpdateStatusDriverUseCase.Execute(uint(id), req.IsActive); err != nil {
 		return h.handleError(ctx, err)
 	}
@@ -168,6 +250,33 @@ func (h *HandlerDrivers) UpdateStatusDriver(ctx fiber.Ctx) error {
 }
 
 func (h *HandlerDrivers) ListUnassignedDrivers(ctx fiber.Ctx) error {
+	if h.driverRepo != nil {
+		tid, isGlobal := middleware.FilterTenantID(ctx)
+		list, err := h.driverRepo.ListDriversUnassignedScoped(tid, isGlobal)
+		if err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
+				Error:   "internal_error",
+				Message: "Error al listar conductores disponibles",
+			})
+		}
+		out := make([]fiber.Map, 0, len(list))
+		for _, d := range list {
+			name, last := "", ""
+			if d.User != nil {
+				name = d.User.Name
+				last = d.User.LastName
+			}
+			out = append(out, fiber.Map{
+				"id":          d.ID,
+				"tenant_id":   d.TenantID,
+				"name":        name,
+				"last_name":   last,
+				"num_licence": d.LicenseNo,
+			})
+		}
+		return ctx.Status(fiber.StatusOK).JSON(out)
+	}
+
 	driversOutput, err := h.listDriverUnassignedUseCase.Execute()
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{

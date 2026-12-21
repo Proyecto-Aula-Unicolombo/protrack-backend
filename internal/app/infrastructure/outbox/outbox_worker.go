@@ -4,9 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log"
 	"time"
 )
+
+var ErrMissingTenantID = errors.New("tenant_id is required for outbox event")
 
 type Publisher interface {
 	PublishRaw(routingKey string, body []byte) error
@@ -28,7 +31,7 @@ func (o *OutboxService) EnqueueTx(tx *sql.Tx, tenantID uint, eventType, routingK
 		return err
 	}
 	if tenantID == 0 {
-		tenantID = 1
+		return ErrMissingTenantID
 	}
 	_, err = tx.Exec(`
 		INSERT INTO outbox_events (tenant_id, event_type, routing_key, payload, status)
@@ -43,7 +46,7 @@ func (o *OutboxService) Enqueue(tenantID uint, eventType, routingKey string, pay
 		return err
 	}
 	if tenantID == 0 {
-		tenantID = 1
+		return ErrMissingTenantID
 	}
 	_, err = o.db.Exec(`
 		INSERT INTO outbox_events (tenant_id, event_type, routing_key, payload, status)
@@ -74,7 +77,7 @@ func (o *OutboxService) StartWorker(ctx context.Context) {
 
 func (o *OutboxService) flushBatch() {
 	rows, err := o.db.Query(`
-		SELECT id, routing_key, payload, attempts, max_attempts
+		SELECT id, tenant_id, routing_key, payload, attempts, max_attempts
 		FROM outbox_events
 		WHERE status IN ('pending', 'failed')
 		  AND next_retry_at <= CURRENT_TIMESTAMP
@@ -88,6 +91,7 @@ func (o *OutboxService) flushBatch() {
 
 	type row struct {
 		id          int64
+		tenantID    uint
 		routingKey  string
 		payload     []byte
 		attempts    int
@@ -97,7 +101,7 @@ func (o *OutboxService) flushBatch() {
 	var batch []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.id, &r.routingKey, &r.payload, &r.attempts, &r.maxAttempts); err == nil {
+		if err := rows.Scan(&r.id, &r.tenantID, &r.routingKey, &r.payload, &r.attempts, &r.maxAttempts); err == nil {
 			batch = append(batch, r)
 		}
 	}

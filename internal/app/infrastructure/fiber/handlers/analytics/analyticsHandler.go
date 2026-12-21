@@ -25,7 +25,7 @@ func NewAnalyticsHandler(db *sql.DB, auditSvc *audit.AuditService) *AnalyticsHan
 
 // GetKPIs computes all Business Model KPIs (Sec. 12.1): TAT, OTD, Incidence Rate, POD %, Fleet Utilization, Freight Revenue.
 func (h *AnalyticsHandler) GetKPIs(ctx fiber.Ctx) error {
-	tenantID := middleware.GetTenantID(ctx)
+	tenantID, isGlobal := middleware.FilterTenantID(ctx)
 
 	var (
 		totalPackages     int64
@@ -52,23 +52,23 @@ func (h *AnalyticsHandler) GetKPIs(ctx fiber.Ctx) error {
 			COUNT(*) FILTER (WHERE status = 'entregado' AND (estimated_delivery_at IS NULL OR COALESCE(delivered_at, updated_at) <= estimated_delivery_at)),
 			COALESCE(AVG(EXTRACT(EPOCH FROM (COALESCE(delivered_at, updated_at) - created_at)) / 3600.0) FILTER (WHERE status = 'entregado'), 0)
 		FROM packages
-		WHERE tenant_id = $1 AND status <> 'cancelado'
-	`, tenantID).Scan(&totalPackages, &deliveredPackages, &onTimePackages, &avgDeliveryHours)
+		WHERE ($1::boolean = true OR tenant_id = $2) AND status <> 'cancelado'
+	`, isGlobal, tenantID).Scan(&totalPackages, &deliveredPackages, &onTimePackages, &avgDeliveryHours)
 
 	_ = h.db.QueryRowContext(ctx.Context(), `
 		SELECT COUNT(DISTINCT p.id)
 		FROM packages p
 		JOIN informationdeliveries idv ON idv.idpackage = p.id
-		WHERE p.tenant_id = $1
+		WHERE ($1::boolean = true OR p.tenant_id = $2)
 		  AND p.status = 'entregado'
 		  AND COALESCE(idv.photo_delivery, '') <> ''
-	`, tenantID).Scan(&podValidPackages)
+	`, isGlobal, tenantID).Scan(&podValidPackages)
 
 	_ = h.db.QueryRowContext(ctx.Context(), `
 		SELECT COUNT(*), COUNT(*) FILTER (WHERE status <> 'cerrado')
 		FROM incidents
-		WHERE tenant_id = $1
-	`, tenantID).Scan(&totalIncidents, &openIncidents)
+		WHERE ($1::boolean = true OR tenant_id = $2)
+	`, isGlobal, tenantID).Scan(&totalIncidents, &openIncidents)
 
 	_ = h.db.QueryRowContext(ctx.Context(), `
 		SELECT
@@ -78,8 +78,8 @@ func (h *AnalyticsHandler) GetKPIs(ctx fiber.Ctx) error {
 				SELECT 1 FROM orders o WHERE o.iddriver = drivers.id AND o.status IN ('asignada', 'en camino')
 			))
 		FROM drivers
-		WHERE tenant_id = $1
-	`, tenantID).Scan(&totalDrivers, &activeDrivers, &busyDrivers)
+		WHERE ($1::boolean = true OR tenant_id = $2)
+	`, isGlobal, tenantID).Scan(&totalDrivers, &activeDrivers, &busyDrivers)
 
 	_ = h.db.QueryRowContext(ctx.Context(), `
 		SELECT
@@ -88,8 +88,8 @@ func (h *AnalyticsHandler) GetKPIs(ctx fiber.Ctx) error {
 				SELECT 1 FROM orders o WHERE o.idvehicle = vehicles.id AND o.status IN ('asignada', 'en camino')
 			))
 		FROM vehicles
-		WHERE tenant_id = $1 AND COALESCE(is_active, true) = true
-	`, tenantID).Scan(&totalVehicles, &busyVehicles)
+		WHERE ($1::boolean = true OR tenant_id = $2) AND COALESCE(is_active, true) = true
+	`, isGlobal, tenantID).Scan(&totalVehicles, &busyVehicles)
 
 	_ = h.db.QueryRowContext(ctx.Context(), `
 		SELECT
@@ -98,12 +98,12 @@ func (h *AnalyticsHandler) GetKPIs(ctx fiber.Ctx) error {
 			COUNT(*) FILTER (WHERE c.is_paid)
 		FROM packages p
 		JOIN comercialinformations c ON c.id = p.idcomercialinformation
-		WHERE p.tenant_id = $1 AND p.status <> 'cancelado'
-	`, tenantID).Scan(&totalRevenue, &collectedRevenue, &paidPackages)
+		WHERE ($1::boolean = true OR p.tenant_id = $2) AND p.status <> 'cancelado'
+	`, isGlobal, tenantID).Scan(&totalRevenue, &collectedRevenue, &paidPackages)
 
 	// Orders breakdown by status
 	ordersByStatus := map[string]int64{}
-	if rows, err := h.db.QueryContext(ctx.Context(), `SELECT status, COUNT(*) FROM orders WHERE tenant_id = $1 GROUP BY status`, tenantID); err == nil {
+	if rows, err := h.db.QueryContext(ctx.Context(), `SELECT status, COUNT(*) FROM orders WHERE ($1::boolean = true OR tenant_id = $2) GROUP BY status`, isGlobal, tenantID); err == nil {
 		for rows.Next() {
 			var st string
 			var cnt int64
@@ -116,7 +116,7 @@ func (h *AnalyticsHandler) GetKPIs(ctx fiber.Ctx) error {
 
 	// Packages breakdown by status
 	packagesByStatus := map[string]int64{}
-	if rows, err := h.db.QueryContext(ctx.Context(), `SELECT status, COUNT(*) FROM packages WHERE tenant_id = $1 GROUP BY status`, tenantID); err == nil {
+	if rows, err := h.db.QueryContext(ctx.Context(), `SELECT status, COUNT(*) FROM packages WHERE ($1::boolean = true OR tenant_id = $2) GROUP BY status`, isGlobal, tenantID); err == nil {
 		for rows.Next() {
 			var st string
 			var cnt int64
@@ -129,7 +129,7 @@ func (h *AnalyticsHandler) GetKPIs(ctx fiber.Ctx) error {
 
 	// Incidents by category
 	incidentsByCategory := map[string]int64{}
-	if rows, err := h.db.QueryContext(ctx.Context(), `SELECT category, COUNT(*) FROM incidents WHERE tenant_id = $1 GROUP BY category`, tenantID); err == nil {
+	if rows, err := h.db.QueryContext(ctx.Context(), `SELECT category, COUNT(*) FROM incidents WHERE ($1::boolean = true OR tenant_id = $2) GROUP BY category`, isGlobal, tenantID); err == nil {
 		for rows.Next() {
 			var cat string
 			var cnt int64
@@ -147,10 +147,10 @@ func (h *AnalyticsHandler) GetKPIs(ctx fiber.Ctx) error {
 		       COUNT(p.id) FILTER (WHERE p.status = 'entregado') AS delivered,
 		       COUNT(p.id) AS created
 		FROM generate_series(CURRENT_DATE - INTERVAL '13 days', CURRENT_DATE, INTERVAL '1 day') d
-		LEFT JOIN packages p ON p.tenant_id = $1 AND p.created_at::date = d::date
+		LEFT JOIN packages p ON ($1::boolean = true OR p.tenant_id = $2) AND p.created_at::date = d::date
 		GROUP BY d
 		ORDER BY d ASC
-	`, tenantID); err == nil {
+	`, isGlobal, tenantID); err == nil {
 		for rows.Next() {
 			var day string
 			var deliv, created int64
@@ -234,7 +234,7 @@ func (h *AnalyticsHandler) GetKPIs(ctx fiber.Ctx) error {
 func (h *AnalyticsHandler) ExportReport(ctx fiber.Ctx) error {
 	reportType := strings.ToLower(ctx.Query("type", "orders"))
 	format := strings.ToLower(ctx.Query("format", "csv"))
-	tenantID := middleware.GetTenantID(ctx)
+	tenantID, isGlobal := middleware.FilterTenantID(ctx)
 
 	var headers []string
 	var rowsData [][]string
@@ -251,10 +251,10 @@ func (h *AnalyticsHandler) ExportReport(ctx fiber.Ctx) error {
 			LEFT JOIN packages p ON p.id = i.idpackage
 			LEFT JOIN drivers d ON d.id = i.iddriver
 			LEFT JOIN users u ON u.id = d.iduser
-			WHERE i.tenant_id = $1
+			WHERE ($1::boolean = true OR i.tenant_id = $2)
 			ORDER BY i.created_at DESC
 			LIMIT 500
-		`, tenantID)
+		`, isGlobal, tenantID)
 		if err == nil {
 			for rows.Next() {
 				var id, oid int
@@ -274,10 +274,10 @@ func (h *AnalyticsHandler) ExportReport(ctx fiber.Ctx) error {
 			JOIN senders s ON s.id = p.idsender
 			JOIN addresspackages a ON a.id = p.idaddresspackage
 			JOIN comercialinformations c ON c.id = p.idcomercialinformation
-			WHERE p.tenant_id = $1
+			WHERE ($1::boolean = true OR p.tenant_id = $2)
 			ORDER BY p.created_at DESC
 			LIMIT 500
-		`, tenantID)
+		`, isGlobal, tenantID)
 		if err == nil {
 			for rows.Next() {
 				var id int
@@ -307,10 +307,10 @@ func (h *AnalyticsHandler) ExportReport(ctx fiber.Ctx) error {
 			LEFT JOIN drivers d ON d.id = o.iddriver
 			LEFT JOIN users u ON u.id = d.iduser
 			LEFT JOIN vehicles v ON v.id = o.idvehicle
-			WHERE o.tenant_id = $1
+			WHERE ($1::boolean = true OR o.tenant_id = $2)
 			ORDER BY o.create_at DESC
 			LIMIT 500
-		`, tenantID)
+		`, isGlobal, tenantID)
 		if err == nil {
 			for rows.Next() {
 				var id, pkgs int
@@ -351,7 +351,8 @@ func (h *AnalyticsHandler) ListAuditLogs(ctx fiber.Ctx) error {
 	}
 	limit, _ := strconv.Atoi(ctx.Query("limit", "50"))
 	offset, _ := strconv.Atoi(ctx.Query("offset", "0"))
-	list, total, err := h.auditSvc.List(middleware.GetTenantID(ctx), ctx.Query("entity_type"), ctx.Query("action"), limit, offset)
+	tid, isGlobal := middleware.FilterTenantID(ctx)
+	list, total, err := h.auditSvc.List(tid, isGlobal, ctx.Query("entity_type"), ctx.Query("action"), limit, offset)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "audit_list_failed"})
 	}

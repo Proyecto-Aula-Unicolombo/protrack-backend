@@ -4,19 +4,37 @@ import (
 	"database/sql"
 	"errors"
 	"protrack-backend/internal/app/domain/ports/repository"
+	"protrack-backend/internal/app/infrastructure/security"
 	"protrack-backend/internal/externalServices/auth"
 	"protrack-backend/internal/utils"
+	"strings"
+	"time"
 )
 
 type LoginInput struct {
-	Email    string
-	Password string
+	Email      string
+	Password   string
+	TenantSlug string
+}
+
+type TenantSummary struct {
+	ID             uint   `json:"id"`
+	Name           string `json:"name"`
+	Slug           string `json:"slug"`
+	Plan           string `json:"plan"`
+	LogoURL        string `json:"logo_url,omitempty"`
+	PrimaryColor   string `json:"primary_color"`
+	SecondaryColor string `json:"secondary_color"`
+	Currency       string `json:"currency"`
+	Timezone       string `json:"timezone"`
+	IsActive       bool   `json:"is_active"`
 }
 
 type LoginOutput struct {
-	Token        string       `json:"token"`
-	RefreshToken string       `json:"refresh_token"`
-	User         UserResponse `json:"user"`
+	Token        string         `json:"token"`
+	RefreshToken string         `json:"refresh_token"`
+	User         UserResponse   `json:"user"`
+	Tenant       *TenantSummary `json:"tenant,omitempty"`
 }
 
 type UserResponse struct {
@@ -34,6 +52,8 @@ var (
 	ErrInvalidCredentials = errors.New("invalid credentials")
 	ErrEmptyCredentials   = errors.New("email and password are required")
 	ErrInactiveAccount    = errors.New("account is inactive")
+	ErrTenantSuspended    = errors.New("tenant is suspended")
+	ErrTenantMismatch     = errors.New("user does not belong to this tenant")
 )
 
 type LoginUseCase struct {
@@ -75,9 +95,36 @@ func (uc *LoginUseCase) Execute(input LoginInput) (*LoginOutput, error) {
 		return nil, ErrInvalidCredentials
 	}
 
-	tenantID := user.TenantID
-	if tenantID == 0 {
-		tenantID = 1
+	if !user.IsActive {
+		return nil, ErrInactiveAccount
+	}
+
+	if user.TenantID == 0 {
+		return nil, ErrTenantSuspended
+	}
+
+	var tenantSummary *TenantSummary
+	if uc.db != nil {
+		var ts TenantSummary
+		var logo sql.NullString
+		err := uc.db.QueryRow(`
+			SELECT id, name, slug, plan, logo_url, COALESCE(primary_color, '#0B5FFF'), COALESCE(secondary_color, '#0F172A'),
+			       COALESCE(currency, 'COP'), COALESCE(timezone, 'America/Bogota'), COALESCE(is_active, false)
+			FROM tenants WHERE id = $1
+		`, user.TenantID).Scan(&ts.ID, &ts.Name, &ts.Slug, &ts.Plan, &logo, &ts.PrimaryColor, &ts.SecondaryColor, &ts.Currency, &ts.Timezone, &ts.IsActive)
+		if err != nil {
+			return nil, ErrTenantSuspended
+		}
+		ts.LogoURL = logo.String
+		if !ts.IsActive && user.Role != "superadmin" {
+			return nil, ErrTenantSuspended
+		}
+		if slug := strings.TrimSpace(input.TenantSlug); slug != "" && user.Role != "superadmin" {
+			if !strings.EqualFold(ts.Slug, slug) {
+				return nil, ErrTenantMismatch
+			}
+		}
+		tenantSummary = &ts
 	}
 
 	var driverID *uint
@@ -91,19 +138,27 @@ func (uc *LoginUseCase) Execute(input LoginInput) (*LoginOutput, error) {
 	var senderID *uint
 	if user.Role == "sender" && uc.db != nil {
 		var sid uint
-		if err := uc.db.QueryRow(`SELECT id FROM senders WHERE user_id = $1 AND is_active = true LIMIT 1`, user.ID).Scan(&sid); err == nil {
+		if err := uc.db.QueryRow(`SELECT id FROM senders WHERE user_id = $1 AND tenant_id = $2 AND is_active = true LIMIT 1`, user.ID, user.TenantID).Scan(&sid); err == nil {
 			senderID = &sid
 		}
 	}
 
-	token, err := uc.jwtService.GenerateTokenWithContext(user.ID, tenantID, user.Email, user.Role, driverID, senderID)
+	token, err := uc.jwtService.GenerateTokenWithContext(user.ID, user.TenantID, user.Email, user.Role, driverID, senderID)
 	if err != nil {
 		return nil, errors.New("error generating token")
 	}
 
-	refreshToken, err := uc.jwtService.GenerateRefreshToken(user.ID, tenantID, user.Email, user.Role, driverID, senderID)
+	refreshToken, err := uc.jwtService.GenerateRefreshToken(user.ID, user.TenantID, user.Email, user.Role, driverID, senderID)
 	if err != nil {
 		return nil, errors.New("error generating refresh token")
+	}
+
+	// Persist hashed refresh token for immediate revocation on logout/suspension
+	if uc.db != nil {
+		_, _ = uc.db.Exec(`
+			INSERT INTO refresh_tokens (user_id, tenant_id, token_hash, expires_at)
+			VALUES ($1, $2, $3, $4)
+		`, user.ID, user.TenantID, security.HashToken(refreshToken), time.Now().UTC().Add(7*24*time.Hour))
 	}
 
 	return &LoginOutput{
@@ -111,7 +166,7 @@ func (uc *LoginUseCase) Execute(input LoginInput) (*LoginOutput, error) {
 		RefreshToken: refreshToken,
 		User: UserResponse{
 			ID:       user.ID,
-			TenantID: tenantID,
+			TenantID: user.TenantID,
 			Name:     user.Name,
 			LastName: user.LastName,
 			Email:    user.Email,
@@ -119,5 +174,6 @@ func (uc *LoginUseCase) Execute(input LoginInput) (*LoginOutput, error) {
 			DriverID: driverID,
 			SenderID: senderID,
 		},
+		Tenant: tenantSummary,
 	}, nil
 }
