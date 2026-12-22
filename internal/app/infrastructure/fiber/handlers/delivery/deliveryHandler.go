@@ -333,6 +333,7 @@ func (h *DeliveryHandler) ReportDelivery(ctx fiber.Ctx) error {
 		"message": "Entrega confirmada correctamente",
 		"data": fiber.Map{
 			"delivery_id":     deliveryID,
+			"order_id":        uint(orderID.Int64),
 			"package_id":      req.PackageID,
 			"status":          "entregado",
 			"photo_delivery":  h.storageSvc.SignURL(photoURL),

@@ -95,28 +95,24 @@ func (h *AuthHandler) Refresh(ctx fiber.Ctx) error {
 	driverID := claims.DriverID
 	senderID := claims.SenderID
 
+	var tx *sql.Tx
 	if h.db != nil {
-		tokenHash := security.HashToken(req.RefreshToken)
-		var revokedAt sql.NullTime
-		var expiresAt time.Time
-		if err := h.db.QueryRow(`
-			SELECT revoked_at, expires_at FROM refresh_tokens
-			WHERE token_hash = $1 AND user_id = $2
-		`, tokenHash, claims.UserID).Scan(&revokedAt, &expiresAt); err == nil {
-			if revokedAt.Valid || time.Now().UTC().After(expiresAt) {
-				return ctx.Status(fiber.StatusUnauthorized).JSON(ErrorResponse{
-					Error:   "refresh_token_revoked",
-					Message: "La sesión ha sido cerrada o expiró",
-				})
-			}
-			// Rotate old refresh token
-			_, _ = h.db.Exec(`UPDATE refresh_tokens SET revoked_at = CURRENT_TIMESTAMP WHERE token_hash = $1`, tokenHash)
+		tx, err = h.db.BeginTx(ctx.Context(), nil)
+		if err != nil {
+			return ctx.SendStatus(503)
 		}
-
+		defer tx.Rollback()
+		err = tx.QueryRow("UPDATE refresh_tokens SET revoked_at=now() WHERE token_hash=$1 AND user_id=$2 AND revoked_at IS NULL AND expires_at>now() RETURNING login_session_id", security.HashToken(req.RefreshToken), claims.UserID).Scan(&claims.LoginSession)
+		if err == sql.ErrNoRows {
+			return ctx.Status(401).JSON(ErrorResponse{Error: "refresh_token_revoked", Message: "Sesión expirada"})
+		}
+		if err != nil {
+			return ctx.SendStatus(503)
+		}
 		// Always re-verify active user + tenant + current role in DB
 		var userActive, tenantActive bool
 		var dbDriver, dbSender sql.NullInt64
-		err := h.db.QueryRow(`
+		err := tx.QueryRow(`
 			SELECT u.tenant_id, u.email, u.role, COALESCE(u.is_active, false), COALESCE(t.is_active, false),
 			       d.id, s.id
 			FROM users u
@@ -151,14 +147,14 @@ func (h *AuthHandler) Refresh(ctx fiber.Ctx) error {
 		}
 	}
 
-	token, err := h.jwtService.GenerateTokenWithContext(claims.UserID, tenantID, email, role, driverID, senderID)
+	token, err := h.jwtService.GenerateTokenWithContext(claims.UserID, tenantID, email, role, driverID, senderID, claims.LoginSession)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
 			Error:   "token_error",
 			Message: "No se pudo renovar el token",
 		})
 	}
-	refresh, err := h.jwtService.GenerateRefreshToken(claims.UserID, tenantID, email, role, driverID, senderID)
+	refresh, err := h.jwtService.GenerateRefreshToken(claims.UserID, tenantID, email, role, driverID, senderID, claims.LoginSession)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(ErrorResponse{
 			Error:   "token_error",
@@ -167,10 +163,13 @@ func (h *AuthHandler) Refresh(ctx fiber.Ctx) error {
 	}
 
 	if h.db != nil {
-		_, _ = h.db.Exec(`
-			INSERT INTO refresh_tokens (user_id, tenant_id, token_hash, expires_at)
-			VALUES ($1, $2, $3, $4)
-		`, claims.UserID, tenantID, security.HashToken(refresh), time.Now().UTC().Add(7*24*time.Hour))
+		_, err = tx.Exec(`
+			INSERT INTO refresh_tokens (user_id, tenant_id, token_hash, expires_at,login_session_id)
+			VALUES ($1, $2, $3, $4,$5)
+		`, claims.UserID, tenantID, security.HashToken(refresh), time.Now().UTC().Add(7*24*time.Hour), claims.LoginSession)
+		if err != nil || tx.Commit() != nil {
+			return ctx.SendStatus(503)
+		}
 	}
 
 	h.setAuthCookie(ctx, token)
@@ -281,7 +280,10 @@ func (h *AuthHandler) Logout(ctx fiber.Ctx) error {
 	_ = ctx.Bind().Body(&req)
 	if h.db != nil {
 		if rt := strings.TrimSpace(req.RefreshToken); rt != "" {
-			_, _ = h.db.Exec(`UPDATE refresh_tokens SET revoked_at = CURRENT_TIMESTAMP WHERE token_hash = $1`, security.HashToken(rt))
+			if _, err := h.db.Exec(`WITH ended AS (UPDATE refresh_tokens SET revoked_at=now() WHERE token_hash=$1 AND revoked_at IS NULL RETURNING login_session_id,user_id)
+UPDATE tracking_sessions SET revoked_at=now() WHERE (login_session_id IN (SELECT login_session_id FROM ended) OR (login_session_id IS NULL AND user_id IN (SELECT user_id FROM ended))) AND revoked_at IS NULL`, security.HashToken(rt)); err != nil {
+				return ctx.SendStatus(503)
+			}
 		}
 		if uid := middleware.GetUserID(ctx); uid > 0 {
 			middleware.InvalidateUserAuthCache(uid)

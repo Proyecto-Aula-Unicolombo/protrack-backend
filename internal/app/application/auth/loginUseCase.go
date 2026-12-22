@@ -3,6 +3,7 @@ package auth
 import (
 	"database/sql"
 	"errors"
+	"github.com/google/uuid"
 	"protrack-backend/internal/app/domain/ports/repository"
 	"protrack-backend/internal/app/infrastructure/security"
 	"protrack-backend/internal/externalServices/auth"
@@ -143,22 +144,26 @@ func (uc *LoginUseCase) Execute(input LoginInput) (*LoginOutput, error) {
 		}
 	}
 
-	token, err := uc.jwtService.GenerateTokenWithContext(user.ID, user.TenantID, user.Email, user.Role, driverID, senderID)
+	loginID := uuid.NewString()
+	token, err := uc.jwtService.GenerateTokenWithContext(user.ID, user.TenantID, user.Email, user.Role, driverID, senderID, loginID)
 	if err != nil {
 		return nil, errors.New("error generating token")
 	}
 
-	refreshToken, err := uc.jwtService.GenerateRefreshToken(user.ID, user.TenantID, user.Email, user.Role, driverID, senderID)
+	refreshToken, err := uc.jwtService.GenerateRefreshToken(user.ID, user.TenantID, user.Email, user.Role, driverID, senderID, loginID)
 	if err != nil {
 		return nil, errors.New("error generating refresh token")
 	}
 
 	// Persist hashed refresh token for immediate revocation on logout/suspension
 	if uc.db != nil {
-		_, _ = uc.db.Exec(`
-			INSERT INTO refresh_tokens (user_id, tenant_id, token_hash, expires_at)
-			VALUES ($1, $2, $3, $4)
-		`, user.ID, user.TenantID, security.HashToken(refreshToken), time.Now().UTC().Add(7*24*time.Hour))
+		_, saveErr := uc.db.Exec(`
+			INSERT INTO refresh_tokens (user_id, tenant_id, token_hash, expires_at,login_session_id)
+			VALUES ($1, $2, $3, $4,$5)
+		`, user.ID, user.TenantID, security.HashToken(refreshToken), time.Now().UTC().Add(7*24*time.Hour), loginID)
+		if saveErr != nil {
+			return nil, saveErr
+		}
 	}
 
 	return &LoginOutput{

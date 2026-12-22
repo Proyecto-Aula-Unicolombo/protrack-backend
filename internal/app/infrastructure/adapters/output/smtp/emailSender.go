@@ -11,6 +11,7 @@ import (
 	"net/smtp"
 	"protrack-backend/internal/app/domain/events"
 	"protrack-backend/internal/app/infrastructure/config"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -149,7 +150,7 @@ func (e *EmailSender) sendMail(to, subject, htmlBody string) error {
 		from, to, subject, htmlBody,
 	)
 
-	addr := fmt.Sprintf("%s:%d", e.cfg.Host, e.cfg.Port)
+	addr := net.JoinHostPort(e.cfg.Host, strconv.Itoa(e.cfg.Port))
 	conn, err := net.DialTimeout("tcp", addr, 15*time.Second)
 	if err != nil {
 		return fmt.Errorf("smtp dial %s: %w", addr, err)

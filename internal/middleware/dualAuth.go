@@ -137,6 +137,16 @@ func JWTAuthWithDB(jwtService *auth.JWTService, db *sql.DB) fiber.Handler {
 			})
 		}
 
+		if db != nil && claims.LoginSession != "" {
+			var live bool
+			if err := db.QueryRowContext(c.Context(), "SELECT EXISTS(SELECT 1 FROM refresh_tokens WHERE login_session_id=$1 AND user_id=$2 AND revoked_at IS NULL AND expires_at>now())", claims.LoginSession, claims.UserID).Scan(&live); err != nil {
+				return c.SendStatus(503)
+			}
+			if !live {
+				return c.SendStatus(401)
+			}
+		}
+		c.Locals("login_session", claims.LoginSession)
 		role := strings.ToLower(claims.Role)
 		tenantID := claims.TenantID
 

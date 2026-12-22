@@ -60,10 +60,10 @@ func (r *TrackRepositoryPostgres) Create(ctx context.Context, tx *sql.Tx, track 
 
 func (r *TrackRepositoryPostgres) GetByOrderID(ctx context.Context, orderID uint) ([]*entities.Track, error) {
 	query := `
-		SELECT id, timestamp, ST_AsBinary(location), idorder
+		SELECT id, recorded_at, ST_AsBinary(location), idorder
 		FROM tracks
 		WHERE idorder = $1
-		ORDER BY timestamp DESC
+		ORDER BY recorded_at DESC, id DESC
 	`
 
 	rows, err := r.db.QueryContext(ctx, query, orderID)
@@ -106,10 +106,10 @@ func (r *TrackRepositoryPostgres) GetByOrderID(ctx context.Context, orderID uint
 
 func (r *TrackRepositoryPostgres) GetLatestByOrderID(ctx context.Context, orderID uint) (*entities.Track, error) {
 	query := `
-		SELECT id, timestamp, ST_AsBinary(location), idorder
+		SELECT id, recorded_at, ST_AsBinary(location), idorder
 		FROM tracks
 		WHERE idorder = $1
-		ORDER BY timestamp DESC
+		ORDER BY recorded_at DESC, id DESC
 		LIMIT 1
 	`
 
@@ -142,10 +142,10 @@ func (r *TrackRepositoryPostgres) GetLatestByOrderID(ctx context.Context, orderI
 
 func (r *TrackRepositoryPostgres) ListByOrderIDWithLimit(ctx context.Context, orderID uint, limit int) ([]*entities.Track, error) {
 	query := `
-		SELECT id, timestamp, ST_AsBinary(location), idorder
+		SELECT id, recorded_at, ST_AsBinary(location), idorder
 		FROM tracks
 		WHERE idorder = $1
-		ORDER BY timestamp DESC
+		ORDER BY recorded_at DESC, id DESC
 		LIMIT $2
 	`
 

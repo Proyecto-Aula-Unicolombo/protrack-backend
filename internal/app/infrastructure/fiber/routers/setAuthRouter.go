@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	authApp "protrack-backend/internal/app/application/auth"
 	"protrack-backend/internal/app/infrastructure/adapters"
+	"protrack-backend/internal/app/infrastructure/adapters/ws"
 	authHandler "protrack-backend/internal/app/infrastructure/fiber/handlers/auth"
 	"protrack-backend/internal/externalServices/auth"
 	"protrack-backend/internal/middleware"
@@ -12,7 +13,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
-func SetAuthRouter(router fiber.Router, db *sql.DB, jwtService *auth.JWTService) {
+func SetAuthRouter(router fiber.Router, db *sql.DB, jwtService *auth.JWTService, hubs ...*ws.Hub) {
 	userRepo := adapters.NewUserRepositoryPostgres(db)
 	driverRepo := adapters.NewDriverRepositoryAdapter(db)
 
@@ -21,6 +22,9 @@ func SetAuthRouter(router fiber.Router, db *sql.DB, jwtService *auth.JWTService)
 
 	authGroup := router.Group("/auth")
 	loginLimiter := middleware.RateLimit(20, time.Minute, func(c fiber.Ctx) string { return "login:" + c.IP() })
+	if len(hubs) > 0 {
+		loginLimiter = hubs[0].LimitLogin(loginLimiter)
+	}
 	authGroup.Post("/login", loginLimiter, handler.Login)
 	authGroup.Post("/refresh", loginLimiter, handler.Refresh)
 	authGroup.Post("/logout", handler.Logout)

@@ -828,20 +828,14 @@ func (h *TrackingHandler) ListActiveOrders(ctx fiber.Ctx) error {
 			o.estimated_distance_km, o.estimated_duration_min,
 			d.id, u.name || ' ' || u.lastname, d.phonenumber,
 			COALESCE(v.plate, ''), COALESCE(v.vehicletype, ''),
-			ST_Y(t.location::geometry), ST_X(t.location::geometry), t.speed_kmh, t.recorded_at,
-			(SELECT COUNT(*) FROM packages p WHERE p.idorder = o.id) AS total_packages,
+			o.tenant_id,
+            EXISTS(SELECT 1 FROM tracking_sessions s WHERE s.order_id=o.id AND s.tenant_id=o.tenant_id AND s.driver_id=o.iddriver AND s.revoked_at IS NULL AND s.expires_at>now() AND s.last_seen_at>now()-interval '90 seconds'),
+            (SELECT COUNT(*) FROM packages p WHERE p.idorder = o.id) AS total_packages,
 			(SELECT COUNT(*) FROM packages p WHERE p.idorder = o.id AND p.status = 'entregado') AS delivered_packages
 		FROM orders o
 		LEFT JOIN drivers d ON d.id = o.iddriver
 		LEFT JOIN users u ON u.id = d.iduser
 		LEFT JOIN vehicles v ON v.id = o.idvehicle
-		LEFT JOIN LATERAL (
-			SELECT location, speed_kmh, recorded_at
-			FROM tracks
-			WHERE idorder = o.id
-			ORDER BY recorded_at DESC
-			LIMIT 1
-		) t ON true
 		WHERE ($1::boolean = true OR o.tenant_id = $2) AND o.status IN ('asignada', 'en camino', 'incidente')
 		ORDER BY o.id DESC
 	`, isGlobal, tenantID)
@@ -850,6 +844,7 @@ func (h *TrackingHandler) ListActiveOrders(ctx fiber.Ctx) error {
 	}
 	defer rows.Close()
 
+	orders := map[uint]uint{}
 	list := make([]fiber.Map, 0)
 	for rows.Next() {
 		var (
@@ -862,14 +857,14 @@ func (h *TrackingHandler) ListActiveOrders(ctx fiber.Ctx) error {
 			did                      sql.NullInt64
 			driverName, driverPhone  sql.NullString
 			plate, vtype             string
-			lat, lng, speed          sql.NullFloat64
-			recAt                    sql.NullTime
+			tenant                   uint
+			deviceOnline             bool
 			totalPkgs, deliveredPkgs int
 		)
 		if err := rows.Scan(
 			&oid, &status, &typeService, &createAt, &assignedAt, &estDist, &estDur,
 			&did, &driverName, &driverPhone, &plate, &vtype,
-			&lat, &lng, &speed, &recAt, &totalPkgs, &deliveredPkgs,
+			&tenant, &deviceOnline, &totalPkgs, &deliveredPkgs,
 		); err != nil {
 			continue
 		}
@@ -887,16 +882,8 @@ func (h *TrackingHandler) ListActiveOrders(ctx fiber.Ctx) error {
 			"delivered_packages": deliveredPkgs,
 			"created_at":         createAt.Format(time.RFC3339),
 		}
-		if lat.Valid && lng.Valid {
-			item["last_location"] = fiber.Map{
-				"latitude":  lat.Float64,
-				"longitude": lng.Float64,
-				"timestamp": recAt.Time.Format(time.RFC3339),
-			}
-		}
-		if speed.Valid {
-			item["speed_kmh"] = speed.Float64
-		}
+		item["device_online"] = deviceOnline
+		orders[oid] = tenant
 		if estDist.Valid {
 			item["estimated_distance_km"] = estDist.Float64
 		}
@@ -906,6 +893,20 @@ func (h *TrackingHandler) ListActiveOrders(ctx fiber.Ctx) error {
 		list = append(list, item)
 	}
 
+	if rows.Err() != nil {
+		return ctx.SendStatus(503)
+	}
+	locations, err := h.hub.Locations(ctx.Context(), orders)
+	if err != nil {
+		return ctx.SendStatus(503)
+	}
+	for _, item := range list {
+		if p, ok := locations[item["order_id"].(uint)]; ok {
+			item["last_location"] = p
+			item["speed_kmh"] = p.Speed
+			item["gps_online"] = time.Since(p.At) < 90*time.Second
+		}
+	}
 	return ctx.JSON(fiber.Map{
 		"data":  list,
 		"count": len(list),

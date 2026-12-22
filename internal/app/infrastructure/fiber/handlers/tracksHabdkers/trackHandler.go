@@ -112,6 +112,9 @@ func (h *TrackHandler) RegisterTrack(ctx fiber.Ctx) error {
 		}
 	}
 
+	if recordedAt.After(time.Now().Add(time.Minute)) {
+		return ctx.SendStatus(400)
+	}
 	var (
 		orderStatus string
 		tenantID    uint = 1
@@ -204,8 +207,8 @@ func (h *TrackHandler) RegisterTrack(ctx fiber.Ctx) error {
 		Latitude:    lat,
 		Longitude:   lng,
 		SpeedKmh:    req.SpeedKmh,
-		Timestamp:   time.Now().UTC().Format(time.RFC3339),
-		RecordedAt:  recordedAt.Format(time.RFC3339),
+		Timestamp:   recordedAt.UTC().Format(time.RFC3339Nano),
+		RecordedAt:  recordedAt.UTC().Format(time.RFC3339Nano),
 		TrackID:     trackID,
 	}
 

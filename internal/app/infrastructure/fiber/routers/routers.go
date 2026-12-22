@@ -156,6 +156,7 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 		wsOrigins = []string{"*"}
 	}
 	hub := ws.NewHub(jwtService, wsOrigins, db)
+	hub.Connect(deps.Ctx)
 	go hub.Run()
 	app.Get("/api/v1/ws", hub.HandleWebSocketConnection)
 
@@ -177,11 +178,13 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 
 	// Public API v1 (Auth + Public B2C Tracking + SaaS Onboarding / Plans / Branding / Password Reset)
 	apiv1 := app.Group("/api/v1")
-	SetAuthRouter(apiv1, db, jwtService)
+	gps := gpsAPI{db, hub}
+	apiv1.Post("/tracks/positions", gps.positions)
+	SetAuthRouter(apiv1, db, jwtService, hub)
 	SetPublicTrackingRouter(apiv1, db, jwtService, deps.StorageSvc)
 
 	pubAuthLimiter := middleware.RateLimit(20, time.Minute, func(c fiber.Ctx) string { return "pub-saas:" + c.IP() })
-	apiv1.Get("/public/plans", saasH.ListPublicPlans)
+	apiv1.Get("/public/plans", hub.PublicPlans(saasH.ListPublicPlans))
 	apiv1.Get("/public/branding/:slug", saasH.GetPublicBranding)
 	apiv1.Get("/public/branding", saasH.GetPublicBranding)
 	apiv1.Post("/onboarding/register", pubAuthLimiter, saasH.RegisterCompany)
@@ -214,6 +217,11 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 	}
 
 	SetPackageRouter(protected, db, deps.StorageSvc)
+	sessions := protected.Group("/tracks/sessions", middleware.RequireRoles("driver"))
+	sessions.Post("/", gps.session)
+	sessions.Post("/history", gps.history)
+	sessions.Post("/:id/renew", gps.session)
+	sessions.Delete("/:id", gps.close)
 	SetTrackRouter(protected, db, hub)
 	SetVehicleRouter(protected, db)
 	SetOrderRouter(protected, db)

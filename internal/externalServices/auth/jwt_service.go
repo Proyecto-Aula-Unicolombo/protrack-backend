@@ -3,6 +3,7 @@ package auth
 import (
 	"errors"
 	"fmt"
+	"github.com/google/uuid"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -15,15 +16,16 @@ const (
 )
 
 type UserClaims struct {
-	UserID     uint   `json:"user_id,omitempty"`
-	TenantID   uint   `json:"tenant_id,omitempty"`
-	Email      string `json:"email,omitempty"`
-	Role       string `json:"role"` // "superadmin", "admin", "coord", "driver", "sender", "client"
-	DriverID   *uint  `json:"driver_id,omitempty"`
-	SenderID   *uint  `json:"sender_id,omitempty"`
-	OrderID    *uint  `json:"order_id,omitempty"`
-	NumPackage string `json:"num_package,omitempty"`
-	TokenType  string `json:"token_type"`
+	LoginSession string `json:"sid,omitempty"`
+	UserID       uint   `json:"user_id,omitempty"`
+	TenantID     uint   `json:"tenant_id,omitempty"`
+	Email        string `json:"email,omitempty"`
+	Role         string `json:"role"` // "superadmin", "admin", "coord", "driver", "sender", "client"
+	DriverID     *uint  `json:"driver_id,omitempty"`
+	SenderID     *uint  `json:"sender_id,omitempty"`
+	OrderID      *uint  `json:"order_id,omitempty"`
+	NumPackage   string `json:"num_package,omitempty"`
+	TokenType    string `json:"token_type"`
 	jwt.RegisteredClaims
 }
 
@@ -45,7 +47,7 @@ var (
 	ErrMissingTenantID = errors.New("tenant_id is required")
 )
 
-func (s *JWTService) GenerateTokenWithContext(userID, tenantID uint, email, role string, driverID, senderID *uint) (string, error) {
+func (s *JWTService) GenerateTokenWithContext(userID, tenantID uint, email, role string, driverID, senderID *uint, session ...string) (string, error) {
 	if tenantID == 0 {
 		return "", ErrMissingTenantID
 	}
@@ -59,6 +61,7 @@ func (s *JWTService) GenerateTokenWithContext(userID, tenantID uint, email, role
 		SenderID:  senderID,
 		TokenType: TokenTypeAccess,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.NewString(),
 			ExpiresAt: jwt.NewNumericDate(now.Add(24 * time.Hour)),
 			IssuedAt:  jwt.NewNumericDate(now),
 			Subject:   email,
@@ -66,11 +69,14 @@ func (s *JWTService) GenerateTokenWithContext(userID, tenantID uint, email, role
 		},
 	}
 
+	if len(session) > 0 {
+		claims.LoginSession = session[0]
+	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return token.SignedString(s.secretKey)
 }
 
-func (s *JWTService) GenerateRefreshToken(userID, tenantID uint, email, role string, driverID, senderID *uint) (string, error) {
+func (s *JWTService) GenerateRefreshToken(userID, tenantID uint, email, role string, driverID, senderID *uint, session ...string) (string, error) {
 	if tenantID == 0 {
 		return "", ErrMissingTenantID
 	}
@@ -84,6 +90,7 @@ func (s *JWTService) GenerateRefreshToken(userID, tenantID uint, email, role str
 		SenderID:  senderID,
 		TokenType: TokenTypeRefresh,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.NewString(),
 			ExpiresAt: jwt.NewNumericDate(now.Add(7 * 24 * time.Hour)),
 			IssuedAt:  jwt.NewNumericDate(now),
 			Subject:   email,
@@ -91,6 +98,9 @@ func (s *JWTService) GenerateRefreshToken(userID, tenantID uint, email, role str
 		},
 	}
 
+	if len(session) > 0 {
+		claims.LoginSession = session[0]
+	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return token.SignedString(s.secretKey)
 }
@@ -109,6 +119,7 @@ func (s *JWTService) GenerateTrackingToken(orderID uint, tenantID uint, numPacka
 		NumPackage: numPackage,
 		TokenType:  TokenTypeTracking,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.NewString(),
 			ExpiresAt: jwt.NewNumericDate(now.Add(4 * time.Hour)),
 			IssuedAt:  jwt.NewNumericDate(now),
 			Subject:   numPackage,

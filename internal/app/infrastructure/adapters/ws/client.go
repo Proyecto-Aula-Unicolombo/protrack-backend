@@ -26,6 +26,7 @@ type Client struct {
 	closeOnce       sync.Once
 	closed          bool
 	mu              sync.RWMutex
+	claims          *auth.UserClaims
 	authenticated   bool
 	role            string // verified server-side: "superadmin", "admin", "coord", "driver", "sender", "client"
 	tenantID        uint
@@ -48,6 +49,9 @@ func NewClient(conn *websocket.Conn, hub *Hub) *Client {
 func (c *Client) applyVerifiedClaims(claims *auth.UserClaims) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.claims = claims
+	c.orderIDs = make(map[uint]struct{})
+	c.allowedOrderIDs = make(map[uint]struct{})
 	c.authenticated = true
 	c.role = claims.Role
 	c.tenantID = claims.TenantID
@@ -152,6 +156,12 @@ func (c *Client) WritePump() {
 				return
 			}
 		case <-ticker.C:
+			c.mu.RLock()
+			claims := c.claims
+			c.mu.RUnlock()
+			if claims != nil && (claims.Valid() != nil || !c.hub.isTokenAllowed(claims)) {
+				return
+			}
 			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
