@@ -176,12 +176,15 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 	external.Post("/webhooks/ecommerce/:platform/:senderId", b2bH.ReceiveEcommerceWebhook)
 	external.Post("/webhooks/payments", saasH.PaymentWebhook)
 
+	// Shared RoutingHandler (reuses in-memory OSRM geometry cache across public & admin tracking)
+	routingH := routingHandler.NewRoutingHandler(db, cfg.Maps)
+
 	// Public API v1 (Auth + Public B2C Tracking + SaaS Onboarding / Plans / Branding / Password Reset)
 	apiv1 := app.Group("/api/v1")
 	gps := gpsAPI{db, hub}
 	apiv1.Post("/tracks/positions", gps.positions)
 	SetAuthRouter(apiv1, db, jwtService, hub)
-	SetPublicTrackingRouter(apiv1, db, jwtService, deps.StorageSvc)
+	SetPublicTrackingRouter(apiv1, db, jwtService, deps.StorageSvc, routingH)
 
 	pubAuthLimiter := middleware.RateLimit(20, time.Minute, func(c fiber.Ctx) string { return "pub-saas:" + c.IP() })
 	apiv1.Get("/public/plans", hub.PublicPlans(saasH.ListPublicPlans))
@@ -240,11 +243,11 @@ func SetupRouters(app *fiber.App, deps RouterDeps) {
 	protected.Get("/audit-logs", middleware.RequireRoles("admin"), quotaSvc.RequireFeature("audit_export"), analyticsH.ListAuditLogs)
 
 	// Intelligence, Route Optimization (VRP), Dynamic ETA & Geocoding (Horizon 2)
-	routingH := routingHandler.NewRoutingHandler(db, cfg.Maps)
 	routingGroup := protected.Group("/routing")
 	routingGroup.Post("/optimize", adminCoord, quotaSvc.RequireFeature("vrp_routing"), routingH.OptimizeRoute)
 	routingGroup.Post("/auto-assign", adminCoord, quotaSvc.RequireFeature("vrp_routing"), routingH.SuggestAssignment)
 	routingGroup.Get("/order/:id/eta", middleware.RequireRoles("admin", "coord", "driver"), routingH.GetOrderETA)
+	routingGroup.Get("/order/:id/geometry", middleware.RequireRoles("admin", "coord", "driver"), routingH.GetOrderGeometry)
 	routingGroup.Get("/geocode", middleware.RequireRoles("admin", "coord", "driver"), routingH.ForwardGeocode)
 	routingGroup.Get("/reverse", middleware.RequireRoles("admin", "coord", "driver"), routingH.ReverseGeocode)
 

@@ -36,6 +36,7 @@ type RoutingHandler struct {
 	db         *sql.DB
 	mapsCfg    config.MapsConfig
 	httpClient *http.Client
+	geomCache  *routeGeometryCache
 }
 
 func NewRoutingHandler(db *sql.DB, mapsCfg config.MapsConfig) *RoutingHandler {
@@ -43,8 +44,9 @@ func NewRoutingHandler(db *sql.DB, mapsCfg config.MapsConfig) *RoutingHandler {
 		db:      db,
 		mapsCfg: mapsCfg,
 		httpClient: &http.Client{
-			Timeout: 8 * time.Second,
+			Timeout: 5 * time.Second,
 		},
+		geomCache: newRouteGeometryCache(),
 	}
 }
 
@@ -103,10 +105,13 @@ func (h *RoutingHandler) GetOrderETA(ctx fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_id"})
 	}
 
+	var (
+		orderTenant uint
+		orderDriver sql.NullInt64
+		orderStatus string
+	)
 	if h.db != nil {
-		var orderTenant uint
-		var orderDriver sql.NullInt64
-		if err := h.db.QueryRowContext(ctx.Context(), `SELECT tenant_id, iddriver FROM orders WHERE id = $1`, orderID).Scan(&orderTenant, &orderDriver); err != nil {
+		if err := h.db.QueryRowContext(ctx.Context(), `SELECT tenant_id, iddriver, status FROM orders WHERE id = $1`, orderID).Scan(&orderTenant, &orderDriver, &orderStatus); err != nil {
 			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "order_not_found"})
 		}
 		if !middleware.GetScope(ctx).CanAccessTenant(orderTenant) {
@@ -117,6 +122,24 @@ func (h *RoutingHandler) GetOrderETA(ctx fiber.Ctx) error {
 			if did == nil || !orderDriver.Valid || uint(orderDriver.Int64) != *did {
 				return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden"})
 			}
+		}
+	}
+
+	// Reuse snapped OSRM road geometry & cache for accurate street distance/ETA when available.
+	if h.db != nil {
+		if geom, err := h.computeOrderGeometry(ctx.Context(), uint(orderID), orderStatus, false); err == nil && geom != nil {
+			return ctx.JSON(fiber.Map{
+				"data": fiber.Map{
+					"order_id":            orderID,
+					"track_points_count":  geom.RawPointsCount,
+					"distance_covered_km": geom.DistanceCoveredKm,
+					"remaining_km":        geom.RemainingKm,
+					"avg_speed_kmh":       geom.AvgSpeedKmh,
+					"eta_minutes":         geom.ETAMinutes,
+					"estimated_arrival":   geom.EstimatedArrival,
+					"source":              geom.RemainingSource,
+				},
+			})
 		}
 	}
 
